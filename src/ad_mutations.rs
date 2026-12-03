@@ -351,6 +351,19 @@ pub enum AdCreativeContent {
         #[schemars(length(min = 1, max = 1000))]
         description: Option<String>,
         call_to_action: Option<CreativeCallToAction>,
+        /// Two to five primary texts shown in this one ad, chosen per person by
+        /// Meta ("multiple text options"). Use instead of `primary_text`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 2000)))]
+        primary_text_options: Vec<String>,
+        /// Two to five headlines for the same ad. Use instead of `headline`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 255)))]
+        headline_options: Vec<String>,
+        /// Two to five descriptions for the same ad. Use instead of `description`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 1000)))]
+        description_options: Vec<String>,
     },
     /// One existing Meta video with a required link call to action.
     Video {
@@ -371,6 +384,19 @@ pub enum AdCreativeContent {
         #[schemars(length(min = 1, max = 1000))]
         description: Option<String>,
         call_to_action: CreativeCallToAction,
+        /// Two to five primary texts shown in this one ad, chosen per person by
+        /// Meta ("multiple text options"). Use instead of `primary_text`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 2000)))]
+        primary_text_options: Vec<String>,
+        /// Two to five headlines for the same ad. Use instead of `headline`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 255)))]
+        headline_options: Vec<String>,
+        /// Two to five descriptions for the same ad. Use instead of `description`.
+        #[serde(default)]
+        #[schemars(default, length(max = 5), inner(length(min = 1, max = 1000)))]
+        description_options: Vec<String>,
     },
     /// A bounded two-to-ten-card link carousel.
     Carousel {
@@ -488,6 +514,8 @@ pub enum CreativeCallToActionType {
     AddToCart,
     ApplyNow,
     BookNow,
+    /// Meta's "Book now" button for appointment and booking links.
+    BookTravel,
     BuyNow,
     ContactUs,
     DonateNow,
@@ -508,6 +536,7 @@ impl CreativeCallToActionType {
             Self::AddToCart => "ADD_TO_CART",
             Self::ApplyNow => "APPLY_NOW",
             Self::BookNow => "BOOK_NOW",
+            Self::BookTravel => "BOOK_TRAVEL",
             Self::BuyNow => "BUY_NOW",
             Self::ContactUs => "CONTACT_US",
             Self::DonateNow => "DONATE_NOW",
@@ -672,6 +701,99 @@ struct RawAssetFeedSpec {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     call_to_action_types: Vec<&'static str>,
     ad_formats: [&'static str; 1],
+}
+
+/// `asset_feed_spec` for one image or video carrying several text options.
+/// The media and the call to action stay in `object_story_spec`.
+#[derive(Debug, Serialize)]
+struct RawTextOptionsFeed {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bodies: Vec<RawTextAsset>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    titles: Vec<RawTextAsset>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    descriptions: Vec<RawTextAsset>,
+    optimization_type: &'static str,
+}
+
+/// Copy for a single-media creative: either plain fields in
+/// `object_story_spec`, or text options in an `asset_feed_spec`.
+#[derive(Debug, Default)]
+struct SingleMediaCopy {
+    message: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    feed: Option<RawTextOptionsFeed>,
+}
+
+struct CopyField<'a> {
+    single: Option<&'a str>,
+    options: &'a [String],
+    max_chars: usize,
+    field: &'static str,
+    options_field: &'static str,
+    allow_newlines: bool,
+}
+
+impl CopyField<'_> {
+    fn single(&self) -> Result<Option<String>, PublicError> {
+        self.single
+            .map(|value| bounded_text(value, self.max_chars, self.field, self.allow_newlines))
+            .transpose()
+    }
+
+    fn assets(&self) -> Result<Vec<RawTextAsset>, PublicError> {
+        if self.options.is_empty() {
+            return Ok(self
+                .single()?
+                .map(|text| vec![RawTextAsset { text }])
+                .unwrap_or_default());
+        }
+        if self.single.is_some() {
+            return Err(PublicError::invalid_input(
+                format!(
+                    "{} and {} cannot be used together",
+                    self.field, self.options_field
+                ),
+                format!("Put every variant in {}", self.options_field),
+            ));
+        }
+        normalized_text_assets(
+            self.options,
+            2,
+            MAX_TEXT_VARIANTS,
+            self.max_chars,
+            self.options_field,
+            self.allow_newlines,
+        )
+    }
+}
+
+fn single_media_copy(
+    primary: &CopyField<'_>,
+    headline: &CopyField<'_>,
+    description: &CopyField<'_>,
+) -> Result<SingleMediaCopy, PublicError> {
+    let with_options = [primary, headline, description]
+        .iter()
+        .any(|field| !field.options.is_empty());
+    if !with_options {
+        return Ok(SingleMediaCopy {
+            message: primary.single()?,
+            title: headline.single()?,
+            description: description.single()?,
+            feed: None,
+        });
+    }
+    Ok(SingleMediaCopy {
+        feed: Some(RawTextOptionsFeed {
+            bodies: primary.assets()?,
+            titles: headline.assets()?,
+            descriptions: description.assets()?,
+            optimization_type: "DEGREES_OF_FREEDOM",
+        }),
+        ..SingleMediaCopy::default()
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1056,9 +1178,20 @@ fn append_creative_content(
             headline,
             description,
             call_to_action,
+            primary_text_options,
+            headline_options,
+            description_options,
         } => {
             let link = https_url(link_url, "link_url")?;
             let (image_hash, picture) = image_link_fields(image)?;
+            let copy = copy_fields(
+                primary_text.as_deref(),
+                primary_text_options,
+                headline.as_deref(),
+                headline_options,
+                description.as_deref(),
+                description_options,
+            )?;
             let story = RawStorySpec {
                 page_id: required_id(page_id, "page_id", "Use a numeric Facebook Page ID")?,
                 instagram_user_id: optional_id(instagram_user_id.as_deref(), "instagram_user_id")?,
@@ -1066,17 +1199,9 @@ fn append_creative_content(
                     link: link.clone(),
                     image_hash,
                     picture,
-                    message: optional_copy_text(
-                        primary_text.as_deref(),
-                        MAX_PRIMARY_TEXT_CHARS,
-                        "primary_text",
-                    )?,
-                    name: optional_text(headline.as_deref(), MAX_HEADLINE_CHARS, "headline")?,
-                    description: optional_text(
-                        description.as_deref(),
-                        MAX_DESCRIPTION_CHARS,
-                        "description",
-                    )?,
+                    message: copy.message,
+                    name: copy.title,
+                    description: copy.description,
                     call_to_action: raw_call_to_action(call_to_action.as_ref(), &link)?,
                     child_attachments: None,
                 }),
@@ -1084,6 +1209,9 @@ fn append_creative_content(
                 template_data: None,
             };
             form.push(("object_story_spec".to_owned(), encode_nested(&story)?));
+            if let Some(feed) = copy.feed {
+                form.push(("asset_feed_spec".to_owned(), encode_nested(&feed)?));
+            }
         }
         AdCreativeContent::Video {
             page_id,
@@ -1095,8 +1223,19 @@ fn append_creative_content(
             headline,
             description,
             call_to_action,
+            primary_text_options,
+            headline_options,
+            description_options,
         } => {
             let link = https_url(link_url, "link_url")?;
+            let copy = copy_fields(
+                primary_text.as_deref(),
+                primary_text_options,
+                headline.as_deref(),
+                headline_options,
+                description.as_deref(),
+                description_options,
+            )?;
             let story = RawStorySpec {
                 page_id: required_id(page_id, "page_id", "Use a numeric Facebook Page ID")?,
                 instagram_user_id: optional_id(instagram_user_id.as_deref(), "instagram_user_id")?,
@@ -1107,22 +1246,17 @@ fn append_creative_content(
                         .as_deref()
                         .map(|url| https_url(url, "thumbnail_url"))
                         .transpose()?,
-                    message: optional_copy_text(
-                        primary_text.as_deref(),
-                        MAX_PRIMARY_TEXT_CHARS,
-                        "primary_text",
-                    )?,
-                    title: optional_text(headline.as_deref(), MAX_HEADLINE_CHARS, "headline")?,
-                    link_description: optional_text(
-                        description.as_deref(),
-                        MAX_DESCRIPTION_CHARS,
-                        "description",
-                    )?,
+                    message: copy.message,
+                    title: copy.title,
+                    link_description: copy.description,
                     call_to_action: raw_call_to_action(Some(call_to_action), &link)?,
                 }),
                 template_data: None,
             };
             form.push(("object_story_spec".to_owned(), encode_nested(&story)?));
+            if let Some(feed) = copy.feed {
+                form.push(("asset_feed_spec".to_owned(), encode_nested(&feed)?));
+            }
         }
         AdCreativeContent::Carousel {
             page_id,
@@ -1328,6 +1462,42 @@ fn image_link_fields(
         CreativeImageSource::Hash { hash } => Ok((Some(normalized_hash(hash)?), None)),
         CreativeImageSource::Url { url } => Ok((None, Some(https_url(url, "image.url")?))),
     }
+}
+
+fn copy_fields(
+    primary_text: Option<&str>,
+    primary_text_options: &[String],
+    headline: Option<&str>,
+    headline_options: &[String],
+    description: Option<&str>,
+    description_options: &[String],
+) -> Result<SingleMediaCopy, PublicError> {
+    single_media_copy(
+        &CopyField {
+            single: primary_text,
+            options: primary_text_options,
+            max_chars: MAX_PRIMARY_TEXT_CHARS,
+            field: "primary_text",
+            options_field: "primary_text_options",
+            allow_newlines: true,
+        },
+        &CopyField {
+            single: headline,
+            options: headline_options,
+            max_chars: MAX_HEADLINE_CHARS,
+            field: "headline",
+            options_field: "headline_options",
+            allow_newlines: false,
+        },
+        &CopyField {
+            single: description,
+            options: description_options,
+            max_chars: MAX_DESCRIPTION_CHARS,
+            field: "description",
+            options_field: "description_options",
+            allow_newlines: false,
+        },
+    )
 }
 
 fn raw_asset_image(image: &CreativeImageSource) -> Result<RawAssetImage, PublicError> {
@@ -1790,6 +1960,9 @@ mod tests {
                     button: CreativeCallToActionType::LearnMore,
                     lead_form_id: Some("4".to_owned()),
                 }),
+                primary_text_options: Vec::new(),
+                headline_options: Vec::new(),
+                description_options: Vec::new(),
             },
             url_tags: Some("utm_source=meta".to_owned()),
             opt_out_product_extensions: None,
@@ -1874,6 +2047,9 @@ mod tests {
                 headline: None,
                 description: None,
                 call_to_action: None,
+                primary_text_options: Vec::new(),
+                headline_options: Vec::new(),
+                description_options: Vec::new(),
             },
             url_tags: None,
             opt_out_product_extensions: opt_out,
@@ -1912,6 +2088,9 @@ mod tests {
                     button: CreativeCallToActionType::LearnMore,
                     lead_form_id: None,
                 },
+                primary_text_options: Vec::new(),
+                headline_options: Vec::new(),
+                description_options: Vec::new(),
             },
             url_tags: None,
             opt_out_product_extensions: None,
@@ -1932,6 +2111,123 @@ mod tests {
                 ],
             }
         );
+    }
+
+    fn video_with_options(
+        primary_text: Option<&str>,
+        primary_text_options: &[&str],
+        headline: Option<&str>,
+        headline_options: &[&str],
+    ) -> CreateAdCreativeInput {
+        let owned = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
+        CreateAdCreativeInput {
+            ad_account_id: "1".to_owned(),
+            name: "Video options".to_owned(),
+            content: AdCreativeContent::Video {
+                page_id: "2".to_owned(),
+                instagram_user_id: Some("5".to_owned()),
+                video_id: "3".to_owned(),
+                thumbnail_url: Some("https://cdn.example/video.jpg".to_owned()),
+                link_url: "https://example.com/book".to_owned(),
+                primary_text: primary_text.map(str::to_owned),
+                headline: headline.map(str::to_owned),
+                description: None,
+                call_to_action: CreativeCallToAction {
+                    button: CreativeCallToActionType::BookTravel,
+                    lead_form_id: None,
+                },
+                primary_text_options: owned(primary_text_options),
+                headline_options: owned(headline_options),
+                description_options: Vec::new(),
+            },
+            url_tags: None,
+            opt_out_product_extensions: None,
+            creative_features: None,
+        }
+    }
+
+    #[test]
+    fn builds_video_with_multiple_text_options_in_one_creative() {
+        let request = build_create_creative_request(&video_with_options(
+            None,
+            &["First\nline", "Second", "Third"],
+            Some("Book in Temple Bar"),
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            form_value(&request.form, "object_story_spec").unwrap(),
+            "{\"page_id\":\"2\",\"instagram_user_id\":\"5\",\"video_data\":{\"video_id\":\"3\",\"image_url\":\"https://cdn.example/video.jpg\",\"call_to_action\":{\"type\":\"BOOK_TRAVEL\",\"value\":{\"link\":\"https://example.com/book\"}}}}"
+        );
+        let feed: serde_json::Value =
+            serde_json::from_str(form_value(&request.form, "asset_feed_spec").unwrap()).unwrap();
+        assert_eq!(
+            feed,
+            json!({
+                "bodies": [{"text": "First\nline"}, {"text": "Second"}, {"text": "Third"}],
+                "titles": [{"text": "Book in Temple Bar"}],
+                "optimization_type": "DEGREES_OF_FREEDOM"
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_text_option_combinations() {
+        let cases = [
+            video_with_options(Some("Single"), &["One", "Two"], None, &[]),
+            video_with_options(None, &["Only one"], None, &[]),
+            video_with_options(None, &["Same", "Same"], None, &[]),
+            video_with_options(None, &["1", "2", "3", "4", "5", "6"], None, &[]),
+            video_with_options(None, &["One", "Two"], Some("Title"), &["A", "B"]),
+        ];
+        for input in cases {
+            assert!(build_create_creative_request(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn single_texts_keep_the_plain_video_shape() {
+        let request =
+            build_create_creative_request(&video_with_options(Some("Hi"), &[], None, &[])).unwrap();
+        assert!(form_value(&request.form, "asset_feed_spec").is_none());
+        assert!(
+            form_value(&request.form, "object_story_spec")
+                .unwrap()
+                .contains("\"message\":\"Hi\"")
+        );
+    }
+
+    #[test]
+    fn builds_image_with_headline_options() {
+        let request = build_create_creative_request(&CreateAdCreativeInput {
+            ad_account_id: "1".to_owned(),
+            name: "Image options".to_owned(),
+            content: AdCreativeContent::Image {
+                page_id: "2".to_owned(),
+                instagram_user_id: None,
+                image: CreativeImageSource::Hash {
+                    hash: "abc".to_owned(),
+                },
+                link_url: "https://example.com/offer".to_owned(),
+                primary_text: Some("Body".to_owned()),
+                headline: None,
+                description: None,
+                call_to_action: None,
+                primary_text_options: Vec::new(),
+                headline_options: vec!["One".to_owned(), "Two".to_owned()],
+                description_options: Vec::new(),
+            },
+            url_tags: None,
+            opt_out_product_extensions: None,
+            creative_features: None,
+        })
+        .unwrap();
+        let story = form_value(&request.form, "object_story_spec").unwrap();
+        assert!(!story.contains("\"message\""));
+        let feed: serde_json::Value =
+            serde_json::from_str(form_value(&request.form, "asset_feed_spec").unwrap()).unwrap();
+        assert_eq!(feed["bodies"], json!([{"text": "Body"}]));
+        assert_eq!(feed["titles"], json!([{"text": "One"}, {"text": "Two"}]));
     }
 
     #[test]
