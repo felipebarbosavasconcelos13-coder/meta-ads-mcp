@@ -3020,7 +3020,7 @@ mod tests {
             let tools = client.peer().list_all_tools().await.unwrap();
             let expected_remote =
                 FAKE_ALLOWED.len() + if writes { WRITE_ALLOWLIST.len() } else { 0 };
-            assert_eq!(tools.len(), 131 + expected_remote, "writes={writes}");
+            assert_eq!(tools.len(), 134 + expected_remote, "writes={writes}");
             for name in WRITE_ALLOWLIST {
                 let listed = tools.iter().find(|tool| tool.name == name);
                 assert_eq!(listed.is_some(), writes, "{name}");
