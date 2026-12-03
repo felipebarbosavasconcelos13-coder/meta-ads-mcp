@@ -32,6 +32,7 @@ mod config;
 mod creatives;
 mod custom_conversion_mutations;
 mod dataset_quality;
+mod diagnostics;
 mod engagement_audiences;
 mod error;
 mod graph;

@@ -96,8 +96,8 @@ to a comma-separated list of groups:
 
 | Group | Tools |
 | --- | --- |
-| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans |
-| `insights` | Insights, async report jobs, reports, custom derived metrics |
+| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans, opportunity score, delivery issues |
+| `insights` | Insights, async report jobs, reports, custom derived metrics, performance trend |
 | `audiences` | Custom, lookalike, engagement and website audiences |
 | `catalogs` | Catalogs, products, feeds, item batches, marketplace signals |
 | `measurement` | Conversions API, datasets, custom conversions |
@@ -110,6 +110,27 @@ to a comma-separated list of groups:
 For example, `META_ADS_TOOLSETS=insights,audiences`. Unset, empty or `all` keeps every tool, and
 an unknown name stops the server at startup. Tools outside the selection are neither listed nor
 callable. A list without `official` turns the official MCP bridge off.
+
+## Native diagnostics
+
+Three read-only tools use the public Graph API v27.0 directly, so they work without the official
+MCP bridge:
+
+- `read_opportunity_score` (`core`): the account's real-time opportunity score
+  (`act_<id>?fields=opportunity_score`). With `include_history`, `from_date`/`to_date` or
+  `include_reasons`, it also reads `/opportunity_score_history`: daily snapshots for up to 45 days,
+  optionally with the per-campaign changes behind each move. History lags up to two days, so
+  `to_date` must be before today (default: two days ago, UTC). The recommendations themselves come
+  from `list_recommendations`.
+- `list_delivery_issues` (`core`): scans campaigns, ad sets and ads (deleted and archived skipped,
+  at most `max_pages` pages per level) and returns only objects with `issues_info` entries,
+  `ad_review_feedback` reasons, or status `DISAPPROVED`/`WITH_ISSUES`.
+- `read_performance_trend` (`insights`): one Insights request with `time_increment` 1 or 7 that
+  compares the current window with the previous one of equal length (default 7 days ending
+  yesterday, UTC). It returns the series, window totals and percent change for spend,
+  impressions, clicks, ctr, cpc, cpm and chosen action types (`actions:<type>`,
+  `cost_per_action:<type>`). Ratios are recomputed from summed totals; days without delivery are
+  absent from the series and count as zero.
 
 ## Official Meta MCP bridge
 
