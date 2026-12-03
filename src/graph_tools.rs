@@ -111,9 +111,9 @@ pub(crate) fn form_fields(
     }
     encode_nonempty_object(fields, "fields")?;
     for (key, value) in fields {
-        if crate::mutation_plan::whatsapp_text(key) {
+        if crate::mutation_plan::whatsapp_business_key(key) {
             return Err(invalid(
-                "This server does not support the requested messaging channel",
+                "WhatsApp Business account fields are not supported by this server",
             ));
         }
         reject_excluded_channel(value)?;
@@ -334,34 +334,23 @@ fn sensitive_output_value(text: &str) -> bool {
 }
 
 // Called only after the shared JSON depth/size limits have been checked.
+// WhatsApp ad destinations, CTAs and links are allowed; only WhatsApp Business
+// account administration keys stay excluded.
 fn reject_excluded_channel(value: &Value) -> Result<(), PublicError> {
-    let excluded = match value {
+    match value {
         Value::Object(object) => {
             for (key, child) in object {
-                if crate::mutation_plan::whatsapp_text(key) {
+                if crate::mutation_plan::whatsapp_business_key(key) {
                     return Err(invalid(
-                        "This server does not support the requested messaging channel",
+                        "WhatsApp Business account fields are not supported by this server",
                     ));
                 }
                 reject_excluded_channel(child)?;
             }
-            false
+            Ok(())
         }
-        Value::Array(items) => {
-            for child in items {
-                reject_excluded_channel(child)?;
-            }
-            false
-        }
-        Value::String(text) => crate::mutation_plan::whatsapp_text(text),
-        _ => false,
-    };
-    if excluded {
-        Err(invalid(
-            "This server does not support the requested messaging channel",
-        ))
-    } else {
-        Ok(())
+        Value::Array(items) => items.iter().try_for_each(reject_excluded_channel),
+        _ => Ok(()),
     }
 }
 
@@ -416,6 +405,27 @@ mod tests {
                     .as_object()
                     .unwrap(),
                 &["spec"]
+            )
+            .is_ok()
+        );
+        let whatsapp_creative = json!({"object_story_spec":{"page_id":"1","link_data":{
+            "link":"https://api.whatsapp.com/send",
+            "call_to_action":{"type":"WHATSAPP_MESSAGE","value":{"app_destination":"WHATSAPP"}}
+        }}});
+        assert!(json(&whatsapp_creative, "creative").is_ok());
+        assert!(
+            json(
+                &json!({"page":{"whats_app_business_phone_number_id":"1"}}),
+                "creative"
+            )
+            .is_err()
+        );
+        assert!(
+            form_fields(
+                json!({"whatsapp_business_account_id":"1"})
+                    .as_object()
+                    .unwrap(),
+                &["whatsapp_business_account_id"]
             )
             .is_err()
         );

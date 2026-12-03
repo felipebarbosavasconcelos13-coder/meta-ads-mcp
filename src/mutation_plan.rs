@@ -45,8 +45,8 @@ const MAX_PREVIEW_PATH_CHARS: usize = 256;
 const MAX_PREVIEW_STRING_CHARS: usize = 128;
 const EXECUTION_OPTIONS: &str = "[\"validate_only\"]";
 
-// v26.0 AdAccount.create_custom_audience codegen. The generated WhatsApp field remains in the
-// source-of-truth list, but the server-wide no-WhatsApp policy rejects it before this allowlist.
+// v26.0 AdAccount.create_custom_audience codegen. The generated WhatsApp Business account field
+// remains in the source-of-truth list, but `whatsapp_business_key` rejects it before this allowlist.
 const CUSTOM_AUDIENCE_CREATE_FIELDS: &[&str] = &[
     "allowed_domains",
     "associated_audience_id",
@@ -1038,8 +1038,10 @@ fn validate_object(
                 "execution_options is server-owned and cannot be supplied",
             ));
         }
-        if credential_key(key) || whatsapp_text(key) {
-            return Err(invalid("credentials and WhatsApp fields are not accepted"));
+        if credential_key(key) || whatsapp_business_key(key) {
+            return Err(invalid(
+                "credentials and WhatsApp Business account fields are not accepted",
+            ));
         }
         validate_value(value, depth + 1, nodes)?;
     }
@@ -1070,11 +1072,8 @@ fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), 
                 || (text.len() >= 40
                     && text.starts_with("EAA")
                     && text.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-                || whatsapp_text(text)
             {
-                return Err(invalid(
-                    "credentials and WhatsApp-specific values are not accepted",
-                ));
+                return Err(invalid("credential-like values are not accepted"));
             }
             Ok(())
         }
@@ -1082,12 +1081,14 @@ fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), 
     }
 }
 
-pub(crate) fn whatsapp_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("whatsapp")
-        || lower.contains("whats_app")
+/// WhatsApp ad destinations, call-to-action types and links are supported.
+/// WhatsApp Business account administration fields (such as
+/// `whats_app_business_phone_number_id`) stay out of scope.
+pub(crate) fn whatsapp_business_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("whats_app")
         || lower.contains("whats-app")
-        || lower.contains("wa.me/")
+        || lower.contains("whatsapp_business")
 }
 
 fn form_from_fields(fields: &Map<String, Value>) -> Result<Vec<(String, String)>, PublicError> {
@@ -1929,13 +1930,54 @@ mod tests {
     }
 
     #[test]
-    fn nested_credentials_whatsapp_and_bounds_are_rejected() {
+    fn whatsapp_ad_destinations_ctas_and_links_are_accepted() {
+        assert!(super::whatsapp_business_key(
+            "whats_app_business_phone_number_id"
+        ));
+        assert!(super::whatsapp_business_key("whatsapp_business_account_id"));
+        assert!(!super::whatsapp_business_key("whatsapp_phone_number"));
+        assert!(
+            prepare_plan(create(
+                MutationResourceType::AdSet,
+                json!({
+                    "name": "Click to WhatsApp",
+                    "destination_type": "WHATSAPP",
+                    "promoted_object": {"page_id": "1", "whatsapp_phone_number": "+5511999999999"},
+                }),
+            ))
+            .is_ok()
+        );
+        assert!(
+            prepare_plan(create(
+                MutationResourceType::AdCreative,
+                json!({
+                    "name": "WhatsApp creative",
+                    "object_story_spec": {
+                        "page_id": "1",
+                        "link_data": {
+                            "link": "https://api.whatsapp.com/send",
+                            "message": "Fale conosco no WhatsApp: https://wa.me/5511999999999",
+                            "call_to_action": {
+                                "type": "WHATSAPP_MESSAGE",
+                                "value": {"app_destination": "WHATSAPP"}
+                            }
+                        }
+                    }
+                }),
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn nested_credentials_whatsapp_business_keys_and_bounds_are_rejected() {
         for fields in [
             json!({"targeting": {"access_token": "secret"}}),
             json!({"targeting": {"refresh_token": "secret"}}),
             json!({"targeting": {"provider_secret": "secret"}}),
             json!({"targeting": {"provider_api_key": "secret"}}),
-            json!({"creative": {"url": "https://wa.me/123"}}),
+            json!({"creative": {"whats_app_business_phone_number_id": "1"}}),
+            json!({"promoted_object": {"whatsapp_business_account_id": "1"}}),
             json!({"creative": {"caption": "EAA0000000000000000000000000000000000000"}}),
             json!({"creative": {"caption": "token=secret"}}),
             json!({"creative": {"caption": "api_key=secret"}}),

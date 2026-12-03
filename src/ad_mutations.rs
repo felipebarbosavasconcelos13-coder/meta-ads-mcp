@@ -32,6 +32,7 @@ const MIN_CAROUSEL_CARDS: usize = 2;
 const MAX_CAROUSEL_CARDS: usize = 10;
 const MAX_RENAME_CHARS: usize = 100;
 const MAX_NESTED_SPEC_BYTES: usize = 64 * 1024;
+const MAX_DISPLAY_LINK_CHARS: usize = 255;
 
 /// Create an ad from an existing creative. This non-idempotent external mutation
 /// defaults to `PAUSED`; a repeated call can create another ad.
@@ -351,6 +352,10 @@ pub enum AdCreativeContent {
         #[schemars(length(min = 1, max = 1000))]
         description: Option<String>,
         call_to_action: Option<CreativeCallToAction>,
+        /// Display link shown instead of the destination URL (Meta `link_data.caption`),
+        /// such as `example.com/offer`. It must reflect the real destination.
+        #[schemars(length(min = 1, max = 255))]
+        display_link: Option<String>,
         /// Two to five primary texts shown in this one ad, chosen per person by
         /// Meta ("multiple text options"). Use instead of `primary_text`.
         #[serde(default)]
@@ -373,8 +378,14 @@ pub enum AdCreativeContent {
         instagram_user_id: Option<String>,
         #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
         video_id: String,
+        /// HTTPS thumbnail image URL. Provide exactly one of `thumbnail_url`
+        /// and `thumbnail_image_hash`.
         #[schemars(length(min = 1, max = 4096), url)]
         thumbnail_url: Option<String>,
+        /// Thumbnail from the ad account image library (hash from list_ad_images).
+        /// Provide exactly one of `thumbnail_url` and `thumbnail_image_hash`.
+        #[schemars(length(min = 1, max = 128), regex(pattern = "^[A-Za-z0-9_-]{1,128}$"))]
+        thumbnail_image_hash: Option<String>,
         #[schemars(length(min = 1, max = 4096), url)]
         link_url: String,
         #[schemars(length(min = 1, max = 2000))]
@@ -384,6 +395,10 @@ pub enum AdCreativeContent {
         #[schemars(length(min = 1, max = 1000))]
         description: Option<String>,
         call_to_action: CreativeCallToAction,
+        /// Display link shown with the call to action (Meta
+        /// `call_to_action.value.link_caption`), such as `example.com/watch`.
+        #[schemars(length(min = 1, max = 255))]
+        display_link: Option<String>,
         /// Two to five primary texts shown in this one ad, chosen per person by
         /// Meta ("multiple text options"). Use instead of `primary_text`.
         #[serde(default)]
@@ -409,6 +424,9 @@ pub enum AdCreativeContent {
         #[schemars(length(min = 1, max = 2000))]
         primary_text: Option<String>,
         call_to_action: Option<CreativeCallToAction>,
+        /// Display link shown instead of the destination URL (Meta `link_data.caption`).
+        #[schemars(length(min = 1, max = 255))]
+        display_link: Option<String>,
         #[schemars(length(min = 2, max = 10))]
         cards: Vec<CarouselCard>,
     },
@@ -501,14 +519,42 @@ pub enum CarouselMedia {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreativeCallToAction {
-    /// Button type from the bounded commonly used v26 set.
+    /// Button type from the bounded commonly used set.
     pub button: CreativeCallToActionType,
     /// Optional numeric lead-generation form ID.
     #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
     pub lead_form_id: Option<String>,
+    /// Messaging app opened by the button (`value.app_destination`). Defaults to
+    /// WHATSAPP for WHATSAPP_MESSAGE, INSTAGRAM_DIRECT for INSTAGRAM_MESSAGE and
+    /// MESSENGER for MESSAGE_PAGE. Pair messaging buttons with a matching ad-set
+    /// `destination_type` and the documented link (for example
+    /// `https://api.whatsapp.com/send`).
+    pub app_destination: Option<CreativeAppDestination>,
+    /// Required for CALL_NOW and only allowed there: an E.164 number such as
+    /// `+5511999999999`, sent as the `tel:` button link.
+    #[schemars(length(min = 8, max = 16), regex(pattern = "^\\+[1-9][0-9]{6,14}$"))]
+    pub phone_number: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CreativeAppDestination {
+    Messenger,
+    Whatsapp,
+    InstagramDirect,
+}
+
+impl CreativeAppDestination {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Messenger => "MESSENGER",
+            Self::Whatsapp => "WHATSAPP",
+            Self::InstagramDirect => "INSTAGRAM_DIRECT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CreativeCallToActionType {
     AddToCart,
@@ -517,17 +563,27 @@ pub enum CreativeCallToActionType {
     /// Meta's "Book now" button for appointment and booking links.
     BookTravel,
     BuyNow,
+    /// Phone call button; requires `phone_number`.
+    CallNow,
     ContactUs,
     DonateNow,
     Download,
     GetOffer,
     GetQuote,
+    /// Instagram Direct conversation button.
+    InstagramMessage,
     LearnMore,
+    /// Messenger (or Instagram Direct) conversation button.
+    MessagePage,
+    /// No button is rendered.
+    NoButton,
     OrderNow,
     ShopNow,
     SignUp,
     Subscribe,
     WatchMore,
+    /// WhatsApp conversation button.
+    WhatsappMessage,
 }
 
 impl CreativeCallToActionType {
@@ -538,18 +594,32 @@ impl CreativeCallToActionType {
             Self::BookNow => "BOOK_NOW",
             Self::BookTravel => "BOOK_TRAVEL",
             Self::BuyNow => "BUY_NOW",
+            Self::CallNow => "CALL_NOW",
             Self::ContactUs => "CONTACT_US",
             Self::DonateNow => "DONATE_NOW",
             Self::Download => "DOWNLOAD",
             Self::GetOffer => "GET_OFFER",
             Self::GetQuote => "GET_QUOTE",
+            Self::InstagramMessage => "INSTAGRAM_MESSAGE",
             Self::LearnMore => "LEARN_MORE",
+            Self::MessagePage => "MESSAGE_PAGE",
+            Self::NoButton => "NO_BUTTON",
             Self::OrderNow => "ORDER_NOW",
             Self::ShopNow => "SHOP_NOW",
             Self::SignUp => "SIGN_UP",
             Self::Subscribe => "SUBSCRIBE",
             Self::WatchMore => "WATCH_MORE",
+            Self::WhatsappMessage => "WHATSAPP_MESSAGE",
         }
+    }
+
+    /// Buttons whose value needs more than a type (a `tel:` link or an app
+    /// destination) and therefore cannot be used as a bare asset-feed type.
+    const fn needs_value(self) -> bool {
+        matches!(
+            self,
+            Self::CallNow | Self::InstagramMessage | Self::MessagePage | Self::WhatsappMessage
+        )
     }
 }
 
@@ -641,6 +711,8 @@ struct RawLinkData {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     call_to_action: Option<RawCallToAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     child_attachments: Option<Vec<RawCarouselCard>>,
@@ -651,6 +723,8 @@ struct RawVideoData {
     video_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -687,6 +761,10 @@ struct RawCallToActionValue {
     link: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     lead_gen_form_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_destination: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_caption: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1178,12 +1256,14 @@ fn append_creative_content(
             headline,
             description,
             call_to_action,
+            display_link,
             primary_text_options,
             headline_options,
             description_options,
         } => {
             let link = https_url(link_url, "link_url")?;
             let (image_hash, picture) = image_link_fields(image)?;
+            let caption = optional_display_link(display_link.as_deref())?;
             let copy = copy_fields(
                 primary_text.as_deref(),
                 primary_text_options,
@@ -1202,7 +1282,8 @@ fn append_creative_content(
                     message: copy.message,
                     name: copy.title,
                     description: copy.description,
-                    call_to_action: raw_call_to_action(call_to_action.as_ref(), &link)?,
+                    caption,
+                    call_to_action: raw_call_to_action(call_to_action.as_ref(), &link, None)?,
                     child_attachments: None,
                 }),
                 video_data: None,
@@ -1218,16 +1299,20 @@ fn append_creative_content(
             instagram_user_id,
             video_id,
             thumbnail_url,
+            thumbnail_image_hash,
             link_url,
             primary_text,
             headline,
             description,
             call_to_action,
+            display_link,
             primary_text_options,
             headline_options,
             description_options,
         } => {
             let link = https_url(link_url, "link_url")?;
+            let (image_url, image_hash) =
+                video_thumbnail(thumbnail_url.as_deref(), thumbnail_image_hash.as_deref())?;
             let copy = copy_fields(
                 primary_text.as_deref(),
                 primary_text_options,
@@ -1242,14 +1327,16 @@ fn append_creative_content(
                 link_data: None,
                 video_data: Some(RawVideoData {
                     video_id: required_id(video_id, "video_id", "Use a numeric Meta video ID")?,
-                    image_url: thumbnail_url
-                        .as_deref()
-                        .map(|url| https_url(url, "thumbnail_url"))
-                        .transpose()?,
+                    image_url,
+                    image_hash,
                     message: copy.message,
                     title: copy.title,
                     link_description: copy.description,
-                    call_to_action: raw_call_to_action(Some(call_to_action), &link)?,
+                    call_to_action: raw_call_to_action(
+                        Some(call_to_action),
+                        &link,
+                        optional_display_link(display_link.as_deref())?,
+                    )?,
                 }),
                 template_data: None,
             };
@@ -1264,6 +1351,7 @@ fn append_creative_content(
             link_url,
             primary_text,
             call_to_action,
+            display_link,
             cards,
         } => {
             if !(MIN_CAROUSEL_CARDS..=MAX_CAROUSEL_CARDS).contains(&cards.len()) {
@@ -1297,7 +1385,11 @@ fn append_creative_content(
                     )?,
                     image_hash,
                     video_id,
-                    call_to_action: raw_call_to_action(card.call_to_action.as_ref(), &card_link)?,
+                    call_to_action: raw_call_to_action(
+                        card.call_to_action.as_ref(),
+                        &card_link,
+                        None,
+                    )?,
                 });
             }
             let story = RawStorySpec {
@@ -1314,7 +1406,8 @@ fn append_creative_content(
                     )?,
                     name: None,
                     description: None,
-                    call_to_action: raw_call_to_action(call_to_action.as_ref(), &link)?,
+                    caption: optional_display_link(display_link.as_deref())?,
+                    call_to_action: raw_call_to_action(call_to_action.as_ref(), &link, None)?,
                     child_attachments: Some(raw_cards),
                 }),
                 video_data: None,
@@ -1380,7 +1473,7 @@ fn append_creative_content(
                 titles,
                 descriptions,
                 link_urls: vec![RawLinkAsset { website_url: link }],
-                call_to_action_types: call_to_action
+                call_to_action_types: type_only_call_to_action(*call_to_action)?
                     .map(|cta| vec![cta.as_str()])
                     .unwrap_or_default(),
                 ad_formats: ["SINGLE_IMAGE"],
@@ -1417,7 +1510,7 @@ fn append_creative_content(
                         MAX_DESCRIPTION_CHARS,
                         "description",
                     )?,
-                    call_to_action: call_to_action
+                    call_to_action: type_only_call_to_action(*call_to_action)?
                         .map(|cta| RawCallToActionType { kind: cta.as_str() }),
                 }),
             };
@@ -1438,21 +1531,191 @@ fn append_creative_content(
 fn raw_call_to_action(
     input: Option<&CreativeCallToAction>,
     link: &str,
+    link_caption: Option<String>,
 ) -> Result<Option<RawCallToAction>, PublicError> {
-    input
-        .map(|input| {
-            Ok(RawCallToAction {
-                kind: input.button.as_str(),
-                value: RawCallToActionValue {
-                    link: link.to_owned(),
-                    lead_gen_form_id: optional_id(
-                        input.lead_form_id.as_deref(),
-                        "call_to_action.lead_form_id",
-                    )?,
-                },
-            })
-        })
-        .transpose()
+    let Some(input) = input else {
+        return Ok(None);
+    };
+    let button = input.button;
+    let lead_gen_form_id =
+        optional_id(input.lead_form_id.as_deref(), "call_to_action.lead_form_id")?;
+    let phone = input.phone_number.as_deref().map(e164_phone).transpose()?;
+    let value_link = match (button, phone) {
+        (CreativeCallToActionType::CallNow, Some(phone)) => format!("tel:{phone}"),
+        (CreativeCallToActionType::CallNow, None) => {
+            return Err(PublicError::invalid_input(
+                "CALL_NOW requires call_to_action.phone_number",
+                "Provide an E.164 number such as +5511999999999",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(PublicError::invalid_input(
+                "call_to_action.phone_number is only used with CALL_NOW",
+                "Remove phone_number or use the CALL_NOW button",
+            ));
+        }
+        (_, None) => link.to_owned(),
+    };
+    let app_destination = cta_app_destination(button, input.app_destination)?;
+    if lead_gen_form_id.is_some()
+        && (app_destination.is_some()
+            || matches!(
+                button,
+                CreativeCallToActionType::CallNow | CreativeCallToActionType::NoButton
+            ))
+    {
+        return Err(PublicError::invalid_input(
+            "call_to_action.lead_form_id cannot be combined with messaging, call, or no-button CTAs",
+            "Use a lead-form button such as SIGN_UP or remove lead_form_id",
+        ));
+    }
+    Ok(Some(RawCallToAction {
+        kind: button.as_str(),
+        value: RawCallToActionValue {
+            link: value_link,
+            lead_gen_form_id,
+            app_destination: app_destination.map(CreativeAppDestination::as_str),
+            link_caption,
+        },
+    }))
+}
+
+/// Resolve `value.app_destination` following Meta's messaging-ads guides:
+/// WHATSAPP_MESSAGE opens WhatsApp, INSTAGRAM_MESSAGE opens Instagram Direct and
+/// MESSAGE_PAGE opens Messenger (or Instagram Direct).
+fn cta_app_destination(
+    button: CreativeCallToActionType,
+    requested: Option<CreativeAppDestination>,
+) -> Result<Option<CreativeAppDestination>, PublicError> {
+    use CreativeAppDestination as Destination;
+    use CreativeCallToActionType as Button;
+    let mismatch = |expected: &str| {
+        Err(PublicError::invalid_input(
+            format!(
+                "call_to_action.app_destination does not match the {} button",
+                button.as_str()
+            ),
+            format!("Use {expected} or omit app_destination"),
+        ))
+    };
+    match (button, requested) {
+        (Button::WhatsappMessage, None | Some(Destination::Whatsapp)) => {
+            Ok(Some(Destination::Whatsapp))
+        }
+        (Button::WhatsappMessage, Some(_)) => mismatch("WHATSAPP"),
+        (Button::InstagramMessage, None | Some(Destination::InstagramDirect)) => {
+            Ok(Some(Destination::InstagramDirect))
+        }
+        (Button::InstagramMessage, Some(_)) => mismatch("INSTAGRAM_DIRECT"),
+        (Button::MessagePage, None | Some(Destination::Messenger)) => {
+            Ok(Some(Destination::Messenger))
+        }
+        (Button::MessagePage, Some(Destination::InstagramDirect)) => {
+            Ok(Some(Destination::InstagramDirect))
+        }
+        (Button::MessagePage, Some(Destination::Whatsapp)) => {
+            mismatch("MESSENGER or INSTAGRAM_DIRECT (WhatsApp uses WHATSAPP_MESSAGE)")
+        }
+        (Button::CallNow | Button::NoButton, Some(_)) => Err(PublicError::invalid_input(
+            format!(
+                "call_to_action.app_destination is not used with {}",
+                button.as_str()
+            ),
+            "Remove app_destination",
+        )),
+        (_, requested) => Ok(requested),
+    }
+}
+
+/// Asset-feed and catalog-template buttons carry only a type, so buttons that
+/// need a `tel:` link or an app destination are refused there.
+fn type_only_call_to_action(
+    button: Option<CreativeCallToActionType>,
+) -> Result<Option<CreativeCallToActionType>, PublicError> {
+    match button {
+        Some(button) if button.needs_value() => Err(PublicError::invalid_input(
+            format!(
+                "{} is not available for this creative kind",
+                button.as_str()
+            ),
+            "Use an image, video, or carousel creative for messaging and call buttons",
+        )),
+        other => Ok(other),
+    }
+}
+
+fn e164_phone(raw: &str) -> Result<String, PublicError> {
+    let value = raw.trim();
+    let digits = value.strip_prefix('+').unwrap_or_default();
+    if !(7..=15).contains(&digits.len())
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || digits.starts_with('0')
+    {
+        return Err(PublicError::invalid_input(
+            "call_to_action.phone_number must be an E.164 number",
+            "Use + followed by the country code and number, such as +5511999999999",
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn video_thumbnail(
+    url: Option<&str>,
+    hash: Option<&str>,
+) -> Result<(Option<String>, Option<String>), PublicError> {
+    match (url, hash) {
+        (Some(url), None) => Ok((Some(https_url(url, "thumbnail_url")?), None)),
+        (None, Some(hash)) => Ok((None, Some(normalized_hash(hash)?))),
+        _ => Err(PublicError::invalid_input(
+            "video creatives need exactly one of thumbnail_url and thumbnail_image_hash",
+            "Provide an HTTPS thumbnail URL or an image hash from list_ad_images",
+        )),
+    }
+}
+
+fn optional_display_link(raw: Option<&str>) -> Result<Option<String>, PublicError> {
+    raw.map(display_link).transpose()
+}
+
+/// Meta requires the display link to be an actual URL that reflects the
+/// destination; a bare host with an optional path (`example.com/offer`) or an
+/// HTTPS URL is accepted and sent as given.
+fn display_link(raw: &str) -> Result<String, PublicError> {
+    let value = raw.trim();
+    let refuse = || {
+        PublicError::invalid_input(
+            "display_link must be a short credential-free URL such as example.com/offer",
+            "Use a host with an optional path that reflects the real destination",
+        )
+    };
+    if value.is_empty()
+        || value.chars().count() > MAX_DISPLAY_LINK_CHARS
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        || credential_value(value)
+    {
+        return Err(refuse());
+    }
+    let candidate = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("https://{value}")
+    };
+    let url = Url::parse(&candidate).map_err(|_| refuse())?;
+    let host_ok = url
+        .host_str()
+        .is_some_and(|host| host.contains('.') && !host.starts_with('.') && !host.ends_with('.'));
+    if url.scheme() != "https"
+        || !host_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(refuse());
+    }
+    Ok(value.to_owned())
 }
 
 fn image_link_fields(
@@ -1776,11 +2039,13 @@ fn ambiguous_result(message: impl Into<String>) -> PublicError {
 mod tests {
     use serde_json::{Value, json};
 
+    use crate::error::PublicError;
+
     use super::{
         AdCopyStatus, AdCreateStatus, AdCreativeContent, AdUpdateStatus, CarouselCard,
         CarouselMedia, CloneAdInput, CreateAdCreativeInput, CreateAdInput, CreativeCallToAction,
-        CreativeCallToActionType, CreativeImageSource, PixelTracking, UpdateAdCreativeInput,
-        UpdateAdInput, build_clone_ad_request, build_create_ad_request,
+        CreativeCallToActionType, CreativeImageSource, MutationRequest, PixelTracking,
+        UpdateAdCreativeInput, UpdateAdInput, build_clone_ad_request, build_create_ad_request,
         build_create_creative_request, build_update_ad_request, build_update_creative_request,
     };
 
@@ -1959,7 +2224,10 @@ mod tests {
                 call_to_action: Some(CreativeCallToAction {
                     button: CreativeCallToActionType::LearnMore,
                     lead_form_id: Some("4".to_owned()),
+                    app_destination: None,
+                    phone_number: None,
                 }),
+                display_link: None,
                 primary_text_options: Vec::new(),
                 headline_options: Vec::new(),
                 description_options: Vec::new(),
@@ -2047,6 +2315,7 @@ mod tests {
                 headline: None,
                 description: None,
                 call_to_action: None,
+                display_link: None,
                 primary_text_options: Vec::new(),
                 headline_options: Vec::new(),
                 description_options: Vec::new(),
@@ -2080,6 +2349,7 @@ mod tests {
                 instagram_user_id: None,
                 video_id: "3".to_owned(),
                 thumbnail_url: Some("https://cdn.example/video.jpg".to_owned()),
+                thumbnail_image_hash: None,
                 link_url: "https://example.com/watch".to_owned(),
                 primary_text: Some("Watch\nnow".to_owned()),
                 headline: Some("Watch".to_owned()),
@@ -2087,7 +2357,10 @@ mod tests {
                 call_to_action: CreativeCallToAction {
                     button: CreativeCallToActionType::LearnMore,
                     lead_form_id: None,
+                    app_destination: None,
+                    phone_number: None,
                 },
+                display_link: None,
                 primary_text_options: Vec::new(),
                 headline_options: Vec::new(),
                 description_options: Vec::new(),
@@ -2128,6 +2401,7 @@ mod tests {
                 instagram_user_id: Some("5".to_owned()),
                 video_id: "3".to_owned(),
                 thumbnail_url: Some("https://cdn.example/video.jpg".to_owned()),
+                thumbnail_image_hash: None,
                 link_url: "https://example.com/book".to_owned(),
                 primary_text: primary_text.map(str::to_owned),
                 headline: headline.map(str::to_owned),
@@ -2135,7 +2409,10 @@ mod tests {
                 call_to_action: CreativeCallToAction {
                     button: CreativeCallToActionType::BookTravel,
                     lead_form_id: None,
+                    app_destination: None,
+                    phone_number: None,
                 },
+                display_link: None,
                 primary_text_options: owned(primary_text_options),
                 headline_options: owned(headline_options),
                 description_options: Vec::new(),
@@ -2213,6 +2490,7 @@ mod tests {
                 headline: None,
                 description: None,
                 call_to_action: None,
+                display_link: None,
                 primary_text_options: Vec::new(),
                 headline_options: vec!["One".to_owned(), "Two".to_owned()],
                 description_options: Vec::new(),
@@ -2345,6 +2623,7 @@ mod tests {
                 link_url: "https://example.com/".to_owned(),
                 primary_text: None,
                 call_to_action: None,
+                display_link: None,
                 cards: vec![CarouselCard {
                     link_url: "https://example.com/one".to_owned(),
                     headline: "One".to_owned(),
@@ -2385,5 +2664,283 @@ mod tests {
             "INHERITED_FROM_SOURCE"
         );
         assert_eq!(AdUpdateStatus::Archived.as_str(), "ARCHIVED");
+    }
+
+    fn creative_from(content: Value) -> Result<MutationRequest, PublicError> {
+        let input = serde_json::from_value::<CreateAdCreativeInput>(json!({
+            "ad_account_id": "act_1",
+            "name": "Creative",
+            "content": content,
+        }))
+        .unwrap();
+        build_create_creative_request(&input)
+    }
+
+    fn story_of(request: &MutationRequest) -> Value {
+        serde_json::from_str(form_value(&request.form, "object_story_spec").unwrap()).unwrap()
+    }
+
+    fn image_with_cta(link: &str, cta: Value) -> Value {
+        json!({
+            "kind": "image",
+            "page_id": "2",
+            "image": {"kind": "hash", "hash": "abc"},
+            "link_url": link,
+            "call_to_action": cta,
+        })
+    }
+
+    #[test]
+    fn builds_click_to_whatsapp_image_creative_with_default_app_destination() {
+        let request = creative_from(image_with_cta(
+            "https://api.whatsapp.com/send",
+            json!({"button": "WHATSAPP_MESSAGE"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            form_value(&request.form, "object_story_spec"),
+            Some(
+                "{\"page_id\":\"2\",\"link_data\":{\"link\":\"https://api.whatsapp.com/send\",\"image_hash\":\"abc\",\"call_to_action\":{\"type\":\"WHATSAPP_MESSAGE\",\"value\":{\"link\":\"https://api.whatsapp.com/send\",\"app_destination\":\"WHATSAPP\"}}}}"
+            )
+        );
+    }
+
+    #[test]
+    fn messaging_call_to_actions_resolve_and_refuse_mismatched_destinations() {
+        for (cta, link, kind, destination) in [
+            (
+                json!({"button": "INSTAGRAM_MESSAGE"}),
+                "https://www.instagram.com/",
+                "INSTAGRAM_MESSAGE",
+                "INSTAGRAM_DIRECT",
+            ),
+            (
+                json!({"button": "MESSAGE_PAGE"}),
+                "https://fb.com/messenger_doc/",
+                "MESSAGE_PAGE",
+                "MESSENGER",
+            ),
+            (
+                json!({"button": "MESSAGE_PAGE", "app_destination": "INSTAGRAM_DIRECT"}),
+                "https://www.instagram.com/",
+                "MESSAGE_PAGE",
+                "INSTAGRAM_DIRECT",
+            ),
+            (
+                json!({"button": "LEARN_MORE", "app_destination": "MESSENGER"}),
+                "https://fb.com/messenger_doc/",
+                "LEARN_MORE",
+                "MESSENGER",
+            ),
+        ] {
+            let story = story_of(&creative_from(image_with_cta(link, cta)).unwrap());
+            let value = &story["link_data"]["call_to_action"];
+            assert_eq!(value["type"], kind);
+            assert_eq!(value["value"]["app_destination"], destination);
+            assert_eq!(value["value"]["link"], link);
+        }
+        let no_button = story_of(
+            &creative_from(image_with_cta(
+                "https://example.com/",
+                json!({"button": "NO_BUTTON"}),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            no_button["link_data"]["call_to_action"]["type"],
+            "NO_BUTTON"
+        );
+        assert!(
+            no_button["link_data"]["call_to_action"]["value"]
+                .get("app_destination")
+                .is_none()
+        );
+
+        for cta in [
+            json!({"button": "WHATSAPP_MESSAGE", "app_destination": "MESSENGER"}),
+            json!({"button": "INSTAGRAM_MESSAGE", "app_destination": "WHATSAPP"}),
+            json!({"button": "MESSAGE_PAGE", "app_destination": "WHATSAPP"}),
+            json!({"button": "NO_BUTTON", "app_destination": "MESSENGER"}),
+            json!({"button": "WHATSAPP_MESSAGE", "lead_form_id": "9"}),
+            json!({"button": "NO_BUTTON", "lead_form_id": "9"}),
+        ] {
+            assert!(
+                creative_from(image_with_cta("https://api.whatsapp.com/send", cta.clone()))
+                    .is_err(),
+                "{cta} must be refused"
+            );
+        }
+        assert!(
+            serde_json::from_value::<CreativeCallToAction>(
+                json!({"button": "WHATSAPP_MESSAGE", "app_destination": "TELEGRAM"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn call_now_requires_e164_phone_and_sends_tel_link() {
+        let story = story_of(
+            &creative_from(image_with_cta(
+                "https://example.com/contact",
+                json!({"button": "CALL_NOW", "phone_number": "+5511999999999"}),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(story["link_data"]["link"], "https://example.com/contact");
+        assert_eq!(
+            story["link_data"]["call_to_action"],
+            json!({"type": "CALL_NOW", "value": {"link": "tel:+5511999999999"}})
+        );
+        for cta in [
+            json!({"button": "CALL_NOW"}),
+            json!({"button": "CALL_NOW", "phone_number": "5511999999999"}),
+            json!({"button": "CALL_NOW", "phone_number": "+0511999999"}),
+            json!({"button": "CALL_NOW", "phone_number": "+55 11 99999"}),
+            json!({"button": "CALL_NOW", "phone_number": "+123"}),
+            json!({"button": "CALL_NOW", "phone_number": "+1234567890123456"}),
+            json!({"button": "CALL_NOW", "phone_number": "tel:+5511999999999"}),
+            json!({"button": "CALL_NOW", "phone_number": "+5511999999999", "app_destination": "WHATSAPP"}),
+            json!({"button": "CALL_NOW", "phone_number": "+5511999999999", "lead_form_id": "9"}),
+            json!({"button": "LEARN_MORE", "phone_number": "+5511999999999"}),
+        ] {
+            assert!(
+                creative_from(image_with_cta("https://example.com/contact", cta.clone())).is_err(),
+                "{cta} must be refused"
+            );
+        }
+    }
+
+    fn video_content(extra: Value) -> Value {
+        let mut content = json!({
+            "kind": "video",
+            "page_id": "2",
+            "video_id": "3",
+            "link_url": "https://example.com/watch",
+            "call_to_action": {"button": "LEARN_MORE"},
+        });
+        content
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        content
+    }
+
+    #[test]
+    fn video_thumbnail_accepts_exactly_one_of_url_and_hash() {
+        let story = story_of(
+            &creative_from(video_content(
+                json!({"thumbnail_image_hash": "thumb_hash-1"}),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(story["video_data"]["image_hash"], "thumb_hash-1");
+        assert!(story["video_data"].get("image_url").is_none());
+        let story = story_of(
+            &creative_from(video_content(
+                json!({"thumbnail_url": "https://cdn.example/thumb.jpg"}),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            story["video_data"]["image_url"],
+            "https://cdn.example/thumb.jpg"
+        );
+        assert!(story["video_data"].get("image_hash").is_none());
+        for extra in [
+            json!({}),
+            json!({"thumbnail_url": "https://cdn.example/thumb.jpg", "thumbnail_image_hash": "abc"}),
+            json!({"thumbnail_image_hash": "bad hash"}),
+            json!({"thumbnail_url": "http://cdn.example/thumb.jpg"}),
+        ] {
+            assert!(
+                creative_from(video_content(extra.clone())).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_link_maps_to_caption_or_link_caption_and_is_validated() {
+        let mut image = image_with_cta("https://example.com/offer", json!({"button": "SHOP_NOW"}));
+        image["display_link"] = json!("example.com/offer");
+        let story = story_of(&creative_from(image).unwrap());
+        assert_eq!(story["link_data"]["caption"], "example.com/offer");
+
+        let story = story_of(
+            &creative_from(video_content(json!({
+                "thumbnail_image_hash": "abc",
+                "display_link": "https://www.example.com/watch",
+            })))
+            .unwrap(),
+        );
+        assert_eq!(
+            story["video_data"]["call_to_action"]["value"]["link_caption"],
+            "https://www.example.com/watch"
+        );
+
+        let carousel = json!({
+            "kind": "carousel",
+            "page_id": "2",
+            "link_url": "https://example.com/",
+            "display_link": "example.com",
+            "cards": [
+                {"link_url": "https://example.com/1", "headline": "One", "media": {"kind": "image", "hash": "a"}},
+                {"link_url": "https://example.com/2", "headline": "Two", "media": {"kind": "image", "hash": "b"}},
+            ],
+        });
+        let story = story_of(&creative_from(carousel).unwrap());
+        assert_eq!(story["link_data"]["caption"], "example.com");
+
+        for display in [
+            "",
+            "example",
+            "http://example.com",
+            "example .com",
+            "https://user:pw@example.com",
+            "example.com/?utm_source=meta",
+            "example.com/#top",
+            "example.com/?access_token=secret",
+            &format!("example.com/{}", "a".repeat(250)),
+        ] {
+            let mut image =
+                image_with_cta("https://example.com/offer", json!({"button": "SHOP_NOW"}));
+            image["display_link"] = json!(display);
+            assert!(creative_from(image).is_err(), "{display} must be refused");
+        }
+    }
+
+    #[test]
+    fn asset_feed_and_catalog_refuse_value_bound_buttons() {
+        let flexible = |cta: &str| {
+            json!({
+                "kind": "flexible_image",
+                "page_id": "2",
+                "link_url": "https://example.com/",
+                "images": [{"kind": "hash", "hash": "a"}],
+                "primary_texts": ["Body"],
+                "call_to_action": cta,
+            })
+        };
+        let catalog = |cta: &str| {
+            json!({
+                "kind": "catalog",
+                "page_id": "2",
+                "product_set_id": "7",
+                "link_url": "https://example.com/",
+                "call_to_action": cta,
+            })
+        };
+        for cta in [
+            "WHATSAPP_MESSAGE",
+            "MESSAGE_PAGE",
+            "INSTAGRAM_MESSAGE",
+            "CALL_NOW",
+        ] {
+            assert!(creative_from(flexible(cta)).is_err(), "{cta}");
+            assert!(creative_from(catalog(cta)).is_err(), "{cta}");
+        }
+        assert!(creative_from(flexible("NO_BUTTON")).is_ok());
+        assert!(creative_from(catalog("SHOP_NOW")).is_ok());
     }
 }
