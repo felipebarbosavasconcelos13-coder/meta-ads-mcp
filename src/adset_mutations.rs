@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::{
     audience_estimate::{
         AudienceEstimateTargeting, FlexibleTargetingGroup, PublisherPlatform, TargetingId,
+        validate_geo_locations,
     },
     bounded_json::credential_value,
     error::{PublicError, ToolResponse},
@@ -24,7 +25,6 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_DSA_CHARS: usize = 512;
 const MAX_URL_CHARS: usize = 2_048;
 const MAX_RENAME_CHARS: usize = 100;
-const MAX_COUNTRIES: usize = 250;
 const MAX_TARGETING_IDS: usize = 500;
 const MAX_FLEXIBLE_GROUPS: usize = 25;
 const MAX_FLEXIBLE_ITEMS: usize = 1_000;
@@ -35,6 +35,8 @@ const MAX_TARGETING_BYTES: usize = 64 * 1024;
 const MAX_NESTED_BYTES: usize = 16 * 1024;
 const MAX_COPY_MAPPINGS: usize = 64;
 const MAX_UNIX_TIME: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+const MAX_DAY_PARTS: usize = 50;
+const MINUTES_PER_DAY: u16 = 1_440;
 
 /// Create one ad set. Targeting and budget intent are explicit; delivery defaults
 /// to `PAUSED`. Repeating a successful call creates another ad set.
@@ -56,6 +58,10 @@ pub struct CreateAdSetInput {
     pub budget: CreateAdSetBudget,
     /// Bounded common targeting. Include explicit Advantage+ audience intent.
     pub targeting: AudienceEstimateTargeting,
+    /// Optional ad scheduling (dayparting): hour-aligned delivery windows. Requires a
+    /// lifetime budget (or a lifetime campaign budget); sends `pacing_type=["day_parting"]`.
+    #[schemars(length(min = 1, max = 50))]
+    pub adset_schedule: Option<Vec<AdSetDayPart>>,
     /// Delivery status. Defaults to `PAUSED`; `ACTIVE` begins eligible delivery.
     #[serde(default)]
     #[schemars(default)]
@@ -109,6 +115,10 @@ pub struct UpdateAdSetInput {
     pub billing_event: Option<AdSetBillingEvent>,
     pub budget: Option<UpdateAdSetBudget>,
     pub targeting: Option<AudienceEstimateTargeting>,
+    /// Replace the ad schedule (dayparting); the ad set needs a lifetime budget.
+    /// An empty list turns scheduling off (`pacing_type=["standard"]`).
+    #[schemars(length(max = 50))]
+    pub adset_schedule: Option<Vec<AdSetDayPart>>,
     pub bid: Option<AdSetBid>,
     /// Optional UTC Unix start time, through 2100-01-01.
     #[schemars(range(min = 1, max = 4_102_444_800_u64))]
@@ -240,6 +250,32 @@ pub enum AdSetDestinationType {
     OnPost,
     ShopAutomatic,
     Website,
+}
+
+/// One ad-schedule delivery window, applied on each listed day.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdSetDayPart {
+    /// Start minute of the day on an hour boundary: 0, 60, ... 1380.
+    #[schemars(range(min = 0, max = 1380))]
+    pub start_minute: u16,
+    /// End minute of the day on an hour boundary after `start_minute`: 60 ... 1440.
+    #[schemars(range(min = 60, max = 1440))]
+    pub end_minute: u16,
+    /// Active days, 0 = Sunday through 6 = Saturday.
+    #[schemars(length(min = 1, max = 7), inner(range(min = 0, max = 6)))]
+    pub days: Vec<u8>,
+    /// `USER` (Meta's default) follows each viewer's time zone; `ADVERTISER`
+    /// follows the ad account's time zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone_type: Option<DayPartTimezone>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DayPartTimezone {
+    User,
+    Advertiser,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -571,6 +607,12 @@ fn build_create_request(input: &CreateAdSetInput) -> Result<MutationRequest, Pub
     form.push(("billing_event".to_owned(), wire_enum(input.billing_event)));
     form.push(("status".to_owned(), wire_enum(input.status)));
     append_create_budget(&mut form, &input.budget, input.end_time)?;
+    if let Some(schedule) = &input.adset_schedule {
+        if matches!(input.budget, CreateAdSetBudget::Daily { .. }) {
+            return Err(daily_budget_schedule_error());
+        }
+        append_schedule(&mut form, schedule, false)?;
+    }
     form.push(("targeting".to_owned(), encode_targeting(&input.targeting)?));
     append_bid(&mut form, input.bid.as_ref())?;
     append_timestamp(&mut form, "start_time", input.start_time);
@@ -624,6 +666,12 @@ fn build_update_request(input: &UpdateAdSetInput) -> Result<MutationRequest, Pub
     }
     if let Some(budget) = &input.budget {
         append_update_budget(&mut form, budget)?;
+    }
+    if let Some(schedule) = &input.adset_schedule {
+        if !schedule.is_empty() && matches!(input.budget, Some(UpdateAdSetBudget::Daily { .. })) {
+            return Err(daily_budget_schedule_error());
+        }
+        append_schedule(&mut form, schedule, true)?;
     }
     if let Some(targeting) = &input.targeting {
         validate_targeting(targeting, false)?;
@@ -815,6 +863,97 @@ fn append_update_budget(
     Ok(())
 }
 
+fn daily_budget_schedule_error() -> PublicError {
+    PublicError::invalid_input(
+        "ad scheduling requires a lifetime budget, not a daily budget",
+        "Use a lifetime budget with end_time, or omit adset_schedule",
+    )
+}
+
+/// Append `pacing_type` and `adset_schedule`. An empty schedule (update only) turns
+/// scheduling off as Meta documents: `pacing_type=["standard"]` and `adset_schedule=[]`.
+fn append_schedule(
+    form: &mut Vec<(String, String)>,
+    schedule: &[AdSetDayPart],
+    allow_clear: bool,
+) -> Result<(), PublicError> {
+    if schedule.is_empty() {
+        if !allow_clear {
+            return Err(PublicError::invalid_input(
+                "adset_schedule must contain at least one window",
+                "Omit adset_schedule for all-day delivery",
+            ));
+        }
+        form.push(("pacing_type".to_owned(), "[\"standard\"]".to_owned()));
+        form.push(("adset_schedule".to_owned(), "[]".to_owned()));
+        return Ok(());
+    }
+    validate_schedule(schedule)?;
+    form.push(("pacing_type".to_owned(), "[\"day_parting\"]".to_owned()));
+    form.push((
+        "adset_schedule".to_owned(),
+        encode_nested(schedule, "adset_schedule")?,
+    ));
+    Ok(())
+}
+
+fn validate_schedule(schedule: &[AdSetDayPart]) -> Result<(), PublicError> {
+    if schedule.len() > MAX_DAY_PARTS {
+        return Err(PublicError::invalid_input(
+            "adset_schedule must contain 1 through 50 windows",
+            "Merge adjacent windows that share the same days",
+        ));
+    }
+    for part in schedule {
+        if part.start_minute % 60 != 0
+            || part.end_minute % 60 != 0
+            || part.start_minute >= part.end_minute
+            || part.end_minute > MINUTES_PER_DAY
+        {
+            return Err(PublicError::invalid_input(
+                "schedule windows must start and end on hour boundaries within one day",
+                "Use minutes such as 540 to 720 (09:00-12:00); end_minute is at most 1440",
+            ));
+        }
+        let mut seen = [false; 7];
+        for &day in &part.days {
+            let Some(slot) = seen.get_mut(usize::from(day)) else {
+                return Err(PublicError::invalid_input(
+                    "schedule days must be 0 (Sunday) through 6 (Saturday)",
+                    "List each active day once",
+                ));
+            };
+            if *slot {
+                return Err(PublicError::invalid_input(
+                    "schedule days must not repeat within a window",
+                    "List each active day once",
+                ));
+            }
+            *slot = true;
+        }
+        if part.days.is_empty() {
+            return Err(PublicError::invalid_input(
+                "each schedule window needs at least one day",
+                "Use 0 (Sunday) through 6 (Saturday)",
+            ));
+        }
+    }
+    for (index, first) in schedule.iter().enumerate() {
+        for second in &schedule[index + 1..] {
+            let shares_day = first.days.iter().any(|day| second.days.contains(day));
+            let overlaps =
+                first.start_minute < second.end_minute && second.start_minute < first.end_minute;
+            if shares_day && overlaps {
+                return Err(PublicError::invalid_input(
+                    "schedule windows overlap on the same day",
+                    "Merge or separate windows that share a day",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_bid(form: &mut Vec<(String, String)>, bid: Option<&AdSetBid>) -> Result<(), PublicError> {
     let Some(bid) = bid else {
         return Ok(());
@@ -862,18 +1001,7 @@ fn validate_targeting(
     targeting: &AudienceEstimateTargeting,
     require_advantage_intent: bool,
 ) -> Result<(), PublicError> {
-    let countries = &targeting.geo_locations.countries;
-    if countries.is_empty()
-        || countries.len() > MAX_COUNTRIES
-        || countries.iter().any(|country| {
-            country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_uppercase())
-        })
-    {
-        return Err(PublicError::invalid_input(
-            "countries must contain 1 through 250 two-letter uppercase codes",
-            "Use codes such as `US`, `GB`, or `CA`",
-        ));
-    }
+    validate_geo_locations(&targeting.geo_locations)?;
     if require_advantage_intent && targeting.targeting_automation.is_none() {
         return Err(PublicError::invalid_input(
             "ad-set creation requires explicit Advantage+ audience intent",
@@ -1410,6 +1538,7 @@ mod tests {
             billing_event: AdSetBillingEvent::Impressions,
             budget: CreateAdSetBudget::Daily { amount: 2_500 },
             targeting: targeting(),
+            adset_schedule: None,
             status: AdSetCreateStatus::Paused,
             bid: Some(AdSetBid::LowestCostWithBidCap { amount: 300 }),
             start_time: None,
@@ -1472,6 +1601,7 @@ mod tests {
             billing_event: None,
             budget: Some(UpdateAdSetBudget::Lifetime { amount: 9_000 }),
             targeting: None,
+            adset_schedule: None,
             bid: Some(AdSetBid::LowestCostWithMinRoas {
                 roas_average_floor: 20_000,
             }),
@@ -1542,6 +1672,219 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn create_json() -> Value {
+        json!({
+            "ad_account_id": "123",
+            "campaign_id": "456",
+            "name": "Local",
+            "optimization_goal": "REACH",
+            "billing_event": "IMPRESSIONS",
+            "budget": {"kind": "lifetime", "amount": 100_000},
+            "end_time": 1_800_086_400,
+            "targeting": {
+                "geo_locations": {"countries": ["US"]},
+                "targeting_automation": {"advantage_audience": false}
+            }
+        })
+    }
+
+    fn form_value<'a>(form: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        form.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn encodes_regions_cities_zips_and_custom_locations() {
+        let mut value = create_json();
+        value["targeting"]["geo_locations"] = json!({
+            "regions": [{"key": "3886"}],
+            "cities": [
+                {"key": "2420605", "radius": 10, "distance_unit": "mile"},
+                {"key": "777934"}
+            ],
+            "zips": [{"key": "US:94304"}],
+            "custom_locations": [
+                {"latitude": -23.55, "longitude": -46.63, "radius": 5.0, "distance_unit": "kilometer"}
+            ]
+        });
+        let input: CreateAdSetInput = serde_json::from_value(value).expect("valid shape");
+        let request = build_create_request(&input).expect("valid request");
+        let targeting: Value =
+            serde_json::from_str(form_value(&request.form, "targeting").expect("targeting"))
+                .expect("targeting JSON");
+        assert_eq!(
+            targeting["geo_locations"],
+            json!({
+                "regions": [{"key": "3886"}],
+                "cities": [
+                    {"key": "2420605", "radius": 10, "distance_unit": "mile"},
+                    {"key": "777934"}
+                ],
+                "zips": [{"key": "US:94304"}],
+                "custom_locations": [
+                    {"latitude": -23.55, "longitude": -46.63, "radius": 5.0, "distance_unit": "kilometer"}
+                ]
+            })
+        );
+        assert!(targeting["geo_locations"].get("countries").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_geo_locations() {
+        for geo in [
+            json!({}),
+            json!({"countries": []}),
+            json!({"regions": []}),
+            json!({"regions": [{"key": "Texas"}]}),
+            json!({"cities": [{"key": "2420605", "radius": 9, "distance_unit": "mile"}]}),
+            json!({"cities": [{"key": "2420605", "radius": 51, "distance_unit": "mile"}]}),
+            json!({"cities": [{"key": "2420605", "radius": 16, "distance_unit": "kilometer"}]}),
+            json!({"cities": [{"key": "2420605", "radius": 20}]}),
+            json!({"cities": [{"key": "2420605", "distance_unit": "mile"}]}),
+            json!({"zips": [{"key": "94304"}]}),
+            json!({"zips": [{"key": "us:94304"}]}),
+            json!({"custom_locations": [{"latitude": 91.0, "longitude": 0.0, "radius": 5.0, "distance_unit": "mile"}]}),
+            json!({"custom_locations": [{"latitude": 0.0, "longitude": 0.0, "radius": 0.5, "distance_unit": "mile"}]}),
+            json!({"custom_locations": [{"latitude": 0.0, "longitude": 0.0, "radius": 0.8, "distance_unit": "kilometer"}]}),
+            json!({"custom_locations": [{"latitude": 0.0, "longitude": 0.0, "radius": 81.0, "distance_unit": "kilometer"}]}),
+        ] {
+            let mut value = create_json();
+            value["targeting"]["geo_locations"] = geo.clone();
+            let input: CreateAdSetInput = serde_json::from_value(value).expect("closed shape");
+            assert!(build_create_request(&input).is_err(), "accepted {geo}");
+        }
+
+        let mut value = create_json();
+        value["targeting"]["geo_locations"] = json!({
+            "custom_locations": [{"latitude": 0.0, "longitude": 0.0, "radius": 5.0}]
+        });
+        assert!(serde_json::from_value::<CreateAdSetInput>(value).is_err());
+
+        let mut value = create_json();
+        value["targeting"]["geo_locations"]["location_types"] = json!(["home"]);
+        assert!(serde_json::from_value::<CreateAdSetInput>(value).is_err());
+
+        let mut value = create_json();
+        value["targeting"]["geo_locations"] = json!({
+            "cities": [{"key": "2420605", "radius": 80, "distance_unit": "kilometer"}],
+            "custom_locations": [{"latitude": 0.0, "longitude": 0.0, "radius": 0.63, "distance_unit": "mile"}]
+        });
+        let input: CreateAdSetInput = serde_json::from_value(value).expect("valid shape");
+        assert!(build_create_request(&input).is_ok());
+    }
+
+    #[test]
+    fn create_sends_day_parting_schedule_with_lifetime_budget() {
+        let mut value = create_json();
+        value["adset_schedule"] = json!([
+            {"start_minute": 540, "end_minute": 720, "days": [1, 2, 3, 4, 5]},
+            {"start_minute": 720, "end_minute": 1440, "days": [1], "timezone_type": "ADVERTISER"}
+        ]);
+        let input: CreateAdSetInput = serde_json::from_value(value).expect("valid shape");
+        let request = build_create_request(&input).expect("valid request");
+        assert_eq!(
+            form_value(&request.form, "pacing_type"),
+            Some("[\"day_parting\"]")
+        );
+        assert_eq!(
+            form_value(&request.form, "adset_schedule"),
+            Some(
+                "[{\"days\":[1,2,3,4,5],\"end_minute\":720,\"start_minute\":540},{\"days\":[1],\"end_minute\":1440,\"start_minute\":720,\"timezone_type\":\"ADVERTISER\"}]"
+            )
+        );
+        assert_eq!(form_value(&request.form, "lifetime_budget"), Some("100000"));
+    }
+
+    #[test]
+    fn rejects_invalid_schedules_and_daily_budgets() {
+        for schedule in [
+            json!([]),
+            json!([{"start_minute": 30, "end_minute": 720, "days": [1]}]),
+            json!([{"start_minute": 540, "end_minute": 750, "days": [1]}]),
+            json!([{"start_minute": 720, "end_minute": 540, "days": [1]}]),
+            json!([{"start_minute": 540, "end_minute": 540, "days": [1]}]),
+            json!([{"start_minute": 0, "end_minute": 1500, "days": [1]}]),
+            json!([{"start_minute": 0, "end_minute": 60, "days": []}]),
+            json!([{"start_minute": 0, "end_minute": 60, "days": [7]}]),
+            json!([{"start_minute": 0, "end_minute": 60, "days": [1, 1]}]),
+            json!([
+                {"start_minute": 540, "end_minute": 720, "days": [1, 2]},
+                {"start_minute": 660, "end_minute": 780, "days": [2]}
+            ]),
+        ] {
+            let mut value = create_json();
+            value["adset_schedule"] = schedule.clone();
+            let input: CreateAdSetInput = serde_json::from_value(value).expect("closed shape");
+            assert!(build_create_request(&input).is_err(), "accepted {schedule}");
+        }
+
+        let mut value = create_json();
+        value["adset_schedule"] =
+            json!([{"start_minute": 0, "end_minute": 60, "days": [1], "timezone_type": "LOCAL"}]);
+        assert!(serde_json::from_value::<CreateAdSetInput>(value).is_err());
+
+        let mut value = create_json();
+        value["budget"] = json!({"kind": "daily", "amount": 2_500});
+        value["adset_schedule"] = json!([{"start_minute": 540, "end_minute": 720, "days": [1]}]);
+        let input: CreateAdSetInput = serde_json::from_value(value).expect("closed shape");
+        assert!(build_create_request(&input).is_err());
+
+        let mut value = create_json();
+        value["adset_schedule"] = json!([
+            {"start_minute": 540, "end_minute": 720, "days": [1]},
+            {"start_minute": 720, "end_minute": 780, "days": [1]},
+            {"start_minute": 540, "end_minute": 720, "days": [2]}
+        ]);
+        let input: CreateAdSetInput = serde_json::from_value(value).expect("valid shape");
+        assert!(build_create_request(&input).is_ok());
+    }
+
+    #[test]
+    fn update_replaces_or_clears_the_schedule() {
+        let input: UpdateAdSetInput = serde_json::from_value(json!({
+            "ad_account_id": "123",
+            "ad_set_id": "789",
+            "adset_schedule": [{"start_minute": 720, "end_minute": 840, "days": [1, 2, 3, 4, 5]}]
+        }))
+        .expect("valid shape");
+        let request = build_update_request(&input).expect("valid request");
+        assert_eq!(
+            request.form,
+            vec![
+                ("pacing_type".to_owned(), "[\"day_parting\"]".to_owned()),
+                (
+                    "adset_schedule".to_owned(),
+                    "[{\"days\":[1,2,3,4,5],\"end_minute\":840,\"start_minute\":720}]".to_owned()
+                ),
+            ]
+        );
+
+        let input: UpdateAdSetInput = serde_json::from_value(json!({
+            "ad_account_id": "123",
+            "ad_set_id": "789",
+            "adset_schedule": []
+        }))
+        .expect("valid shape");
+        let request = build_update_request(&input).expect("valid request");
+        assert_eq!(
+            request.form,
+            vec![
+                ("pacing_type".to_owned(), "[\"standard\"]".to_owned()),
+                ("adset_schedule".to_owned(), "[]".to_owned()),
+            ]
+        );
+
+        let input: UpdateAdSetInput = serde_json::from_value(json!({
+            "ad_account_id": "123",
+            "ad_set_id": "789",
+            "budget": {"kind": "daily", "amount": 2_500},
+            "adset_schedule": [{"start_minute": 720, "end_minute": 840, "days": [1]}]
+        }))
+        .expect("closed shape");
+        assert!(build_update_request(&input).is_err());
     }
 
     #[test]
