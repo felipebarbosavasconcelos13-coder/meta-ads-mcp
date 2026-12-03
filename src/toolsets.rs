@@ -101,6 +101,8 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "inspect_ad_object"
         | "read_ad_inventory"
         | "list_recommendations"
+        | "read_opportunity_score"
+        | "list_delivery_issues"
         | "manage_ad_label"
         | "change_ad_labels"
         | "build_mutation_plan"
@@ -131,7 +133,8 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "read_insights_job_results"
         | "create_report"
         | "list_ad_custom_derived_metrics"
-        | "export_insights_job" => Insights,
+        | "export_insights_job"
+        | "read_performance_trend" => Insights,
         "list_custom_audiences"
         | "read_custom_audience"
         | "create_custom_audience"
