@@ -83,6 +83,7 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "create_ad"
         | "update_ad"
         | "clone_ad"
+        | "duplicate_ad_object"
         | "list_ad_creatives"
         | "read_ad_creative"
         | "create_ad_creative"

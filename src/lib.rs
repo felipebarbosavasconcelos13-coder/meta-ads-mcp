@@ -22,6 +22,7 @@ mod auxiliary_reads;
 mod batch_read;
 mod bounded_json;
 mod budget_schedules;
+mod bulk_duplicate;
 mod campaign_mutations;
 mod campaigns;
 mod capi;

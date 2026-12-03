@@ -281,6 +281,28 @@ It needs a lifetime budget with `end_time`: the server refuses a daily budget an
 `pacing_type=["day_parting"]`. On `update_ad_set`, an empty list turns scheduling off, which sends
 `pacing_type=["standard"]` and `adset_schedule=[]`.
 
+## Duplicating campaigns, ad sets and ads
+
+`duplicate_ad_object` (`core`) copies one object 1 to 20 times. Meta's `/copies` edge makes one
+copy per request, so the tool runs `clone_campaign`, `clone_ad_set` or `clone_ad` once per copy, in
+order, with the same options:
+
+```json
+{
+  "apply_acknowledgement": "APPLY_LIVE_META_ADS_CHANGES",
+  "copies": 3,
+  "source": {"object_type": "ad_set", "ad_account_id": "act_1", "ad_set_id": "123", "deep_copy": true}
+}
+```
+
+`object_type` is `campaign`, `ad_set` or `ad`; the other `source` fields are those of the matching
+clone tool (`deep_copy`, `status`, `rename`, `target_campaign_id`, `start_time`/`end_time`,
+`target_ad_set_id`, `name_suffix`). Copies default to `PAUSED`. The first failure stops the run and
+is never retried: the result lists the IDs already created, `failed_index` (zero-based) and the
+error, and is flagged as an error. Check Ads Manager before repeating, since a repeat creates more
+copies. Each copy is two Graph requests (identity check and copy) against the account's rate
+limits, and a synchronous deep copy is limited by Meta to 3 child ads.
+
 ## Live smoke test
 
 After a build or a Graph version change, run the read-only smoke test against your own account:
