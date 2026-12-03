@@ -20,7 +20,7 @@ use rmcp::{
     RoleClient, RoleServer, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-        JsonObject, Tool,
+        JsonObject, ProtocolVersion, Tool,
     },
     service::{ClientInitializeError, Peer, RunningService, ServiceError},
     transport::{
@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::AccessToken,
     error::{MetaErrorDetails, PublicError, PublicErrorDetails, ToolResponse},
+    tool_list_subscribers::ToolListSubscribers,
 };
 
 pub(crate) const OFFICIAL_MCP_ENV: &str = "META_ADS_OFFICIAL_MCP";
@@ -162,10 +163,28 @@ enum State {
 struct BridgeState {
     connection: State,
     /// Last MCP server peer seen during a `tools/list` request.
-    listing_peer: Option<Peer<RoleServer>>,
+    listing_peer: Option<ListingPeer>,
     /// Set when a `tools/list` returned empty due to bridge failure or a broken
     /// session; cleared on any transition to `Ready` with a list-changed notice.
     listing_incomplete: bool,
+}
+
+/// The client that last listed tools and the protocol its request used.
+#[derive(Clone)]
+struct ListingPeer {
+    peer: Peer<RoleServer>,
+    protocol: Option<ProtocolVersion>,
+}
+
+impl ListingPeer {
+    /// Unscoped `notifications/tools/list_changed` is only for peers older
+    /// than 2026-07-28; newer peers get it through `subscriptions/listen`.
+    /// An unknown version keeps the legacy behavior.
+    fn wants_unscoped_notice(&self) -> bool {
+        self.protocol
+            .as_ref()
+            .is_none_or(|version| *version < ProtocolVersion::V_2026_07_28)
+    }
 }
 
 #[derive(Clone)]
@@ -184,6 +203,8 @@ struct Inner {
     reconnecting: AtomicBool,
     /// Wakes the background reconnect loop when the bridge state changes.
     state_changed: tokio::sync::Notify,
+    /// Open `subscriptions/listen` streams that accepted tool list changes.
+    subscribers: ToolListSubscribers,
     connect_timeout: Duration,
     retry_cooldown: Duration,
     background_retry_window: Duration,
@@ -249,6 +270,7 @@ impl OfficialBridge {
                 connecting: tokio::sync::Mutex::new(()),
                 reconnecting: AtomicBool::new(false),
                 state_changed: tokio::sync::Notify::new(),
+                subscribers: ToolListSubscribers::default(),
                 connect_timeout,
                 retry_cooldown,
                 background_retry_window,
@@ -270,10 +292,14 @@ impl OfficialBridge {
     /// the handshake; after a failure or a dropped session the listing returns
     /// at once and a single background reconnect loop notifies the client when
     /// the tools come back.
-    pub(crate) async fn tools_for_listing(&self, peer: Peer<RoleServer>) -> Vec<Tool> {
+    pub(crate) async fn tools_for_listing(
+        &self,
+        peer: Peer<RoleServer>,
+        protocol: Option<ProtocolVersion>,
+    ) -> Vec<Tool> {
         {
             let mut state = lock(&self.inner.state);
-            state.listing_peer = Some(peer);
+            state.listing_peer = Some(ListingPeer { peer, protocol });
             match &state.connection {
                 State::Ready { client, tools } if session_alive(client) => {
                     let tools = tools.clone();
@@ -441,6 +467,11 @@ impl OfficialBridge {
         error_result(unavailable_error())
     }
 
+    /// Registry of `subscriptions/listen` streams notified when tools return.
+    pub(crate) fn subscribers(&self) -> &ToolListSubscribers {
+        &self.inner.subscribers
+    }
+
     #[cfg(test)]
     pub(crate) fn is_reconnecting(&self) -> bool {
         self.inner.reconnecting.load(Ordering::Acquire)
@@ -556,9 +587,13 @@ impl OfficialBridge {
         if result.is_ok() {
             self.inner.state_changed.notify_waiters();
         }
-        if let Some(peer) = notify_peer {
+        if let Some(listing) = notify_peer {
+            let subscribers = self.inner.subscribers.clone();
             tokio::spawn(async move {
-                if peer.notify_tool_list_changed().await.is_err() {
+                subscribers.notify_tool_list_changed().await;
+                if listing.wants_unscoped_notice()
+                    && listing.peer.notify_tool_list_changed().await.is_err()
+                {
                     tracing::warn!("could not announce the official MCP tools to the client");
                 }
             });
@@ -588,7 +623,7 @@ impl OfficialBridge {
                     let peer_closed = state
                         .listing_peer
                         .as_ref()
-                        .is_some_and(Peer::is_transport_closed);
+                        .is_some_and(|listing| listing.peer.is_transport_closed());
                     let ready = matches!(
                         &state.connection,
                         State::Ready { client, .. } if session_alive(client)

@@ -52,6 +52,7 @@ mod reports;
 mod safety;
 mod server;
 mod targeting_search;
+mod tool_list_subscribers;
 mod toolsets;
 
 pub use auth::{AuthError, LoginOutcome, login};

@@ -134,7 +134,8 @@ The server also exposes read-only tools from Meta's official Ads MCP
   `META_ADS_TOOLSETS` also controls it; the URL is only checked when the bridge is on.
 - **When Meta is unreachable:** the official tools disappear from the list and every local tool
   keeps working. The server retries in the background and sends `notifications/tools/list_changed`
-  when the official tools come back.
+  when the official tools come back: scoped to a `subscriptions/listen` stream for
+  2026-07-28 clients, and as a plain notification for older protocols.
 - **Errors:** calls return a structured error instead of Meta's text:
   - `OFFICIAL_TOOL_ERROR`: the official tool reported an error; only numeric codes and the error
     type are kept;

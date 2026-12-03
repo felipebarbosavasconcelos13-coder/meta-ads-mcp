@@ -187,12 +187,16 @@ impl MetaAdsServer {
     /// connection or dropped session returns at once and the client is notified
     /// when the tools come back. The second value is false when the bridge
     /// returned nothing, so the list must not be cached.
-    async fn listed_tools(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> (Vec<Tool>, bool) {
+    async fn listed_tools(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        protocol: Option<rmcp::model::ProtocolVersion>,
+    ) -> (Vec<Tool>, bool) {
         let mut tools = self.tool_router.list_all();
         let Some(official) = &self.official else {
             return (tools, true);
         };
-        let remote = official.tools_for_listing(peer).await;
+        let remote = official.tools_for_listing(peer, protocol).await;
         let complete = !remote.is_empty();
         tools.extend(
             remote
@@ -1692,9 +1696,40 @@ impl ServerHandler for MetaAdsServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        let (tools, complete) = self.listed_tools(context.peer.clone()).await;
-        let protocol = context.protocol_version().filter(|_| complete);
-        Ok(tools_list_result(tools, protocol))
+        let protocol = context.protocol_version();
+        let (tools, complete) = self
+            .listed_tools(context.peer.clone(), protocol.clone())
+            .await;
+        Ok(tools_list_result(tools, protocol.filter(|_| complete)))
+    }
+
+    /// `subscriptions/listen` (2026-07-28) carries only tool list changes;
+    /// rmcp also intersects this with the request and the capabilities.
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(
+            rmcp::model::SubscriptionFilter::builder()
+                .tools_list_changed()
+                .build(),
+        )
+    }
+
+    /// Keeps the stream open until the client cancels it. While open, the
+    /// bridge sends it a scoped `notifications/tools/list_changed` when the
+    /// official tools come back; the registration ends with this future.
+    async fn listen(
+        &self,
+        context: rmcp::service::SubscriptionContext,
+    ) -> Result<(), rmcp::ErrorData> {
+        let _registration = self
+            .official
+            .as_ref()
+            .filter(|_| context.accepted().tools_list_changed == Some(true))
+            .map(|official| official.subscribers().register(context.sink().clone()));
+        context.cancelled().await;
+        Ok(())
     }
 
     /// Local tools first; an unknown name on the official allowlist goes to
@@ -2542,19 +2577,18 @@ mod tests {
         client.cancel().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn list_changed_on_2026_07_28_reaches_unscoped_handler_while_listen_is_off() {
+    /// A bridge whose first handshake fails and whose listing cooldown is long,
+    /// so the official tools only come back through an explicit tool call.
+    async fn server_with_recovering_bridge() -> (
+        MetaAdsServer,
+        crate::official_bridge::OfficialBridge,
+        crate::official_bridge::tests::FakeOfficial,
+    ) {
         use std::time::Duration;
-
-        use rmcp::{
-            ServiceExt,
-            model::{CallToolRequestParams, ErrorCode, ProtocolVersion, SubscriptionFilter},
-            service::{ClientLifecycleMode, ServiceError, serve_client_with_lifecycle},
-        };
 
         use crate::official_bridge::{
             OfficialBridge,
-            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+            tests::{FAKE_TOKEN, FakeOfficial},
         };
 
         let fake = FakeOfficial::start().await;
@@ -2570,8 +2604,24 @@ mod tests {
         );
         let mut server = MetaAdsServer::new(config).unwrap();
         server.official = Some(bridge.clone());
+        (server, bridge, fake)
+    }
 
-        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+    /// A client negotiated on 2026-07-28 whose unscoped list-changed handler
+    /// reports through the returned channel.
+    async fn connect_2026_notified_client(
+        server: MetaAdsServer,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, ListChangedClient>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        use rmcp::{
+            ServiceExt,
+            model::ProtocolVersion,
+            service::{ClientLifecycleMode, serve_client_with_lifecycle},
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (server_io, client_io) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
             if let Ok(running) = server.serve(server_io).await {
@@ -2587,8 +2637,175 @@ mod tests {
         )
         .await
         .unwrap();
+        (client, rx)
+    }
 
-        // subscriptions/listen is not implemented yet (returns METHOD_NOT_FOUND).
+    /// Lists while the official server is down (local tools only), then brings
+    /// it back and recovers the bridge through a bridged call.
+    async fn recover_bridge_through_call(
+        peer: &rmcp::Peer<rmcp::RoleClient>,
+        fake: &crate::official_bridge::tests::FakeOfficial,
+    ) {
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 131);
+        fake.set_fail_init(false);
+        let result = peer
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    async fn wait_for_subscribers(
+        bridge: &crate::official_bridge::OfficialBridge,
+        expected: usize,
+        timeout: std::time::Duration,
+    ) {
+        tokio::time::timeout(timeout, async {
+            while bridge.subscribers().len() != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected} active tool list subscriptions"));
+    }
+
+    #[tokio::test]
+    async fn listen_on_2026_07_28_gets_exactly_one_scoped_list_changed_after_recovery() {
+        use std::time::Duration;
+
+        use rmcp::model::{GetMeta, ServerNotification, SubscriptionFilter};
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        let requested = SubscriptionFilter::builder()
+            .tools_list_changed()
+            .prompts_list_changed()
+            .build();
+        let mut subscription = client.peer().listen(requested).await.unwrap();
+        assert_eq!(
+            subscription.acknowledged(),
+            &SubscriptionFilter::builder().tools_list_changed().build(),
+            "only tools_list_changed is accepted"
+        );
+        wait_for_subscribers(&bridge, 1, Duration::from_secs(2)).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        let notification = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+            .await
+            .expect("subscription must receive tools/list_changed after recovery")
+            .unwrap()
+            .expect("subscription stayed open");
+        assert!(
+            matches!(
+                notification,
+                ServerNotification::ToolListChangedNotification(_)
+            ),
+            "{notification:?}"
+        );
+        assert_eq!(
+            notification.get_meta().subscription_id().as_ref(),
+            Some(subscription.id()),
+            "the notification is scoped to the listen request"
+        );
+
+        // Exactly one: no second scoped notice and no unscoped one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), subscription.next())
+                .await
+                .is_err(),
+            "no second scoped tools/list_changed"
+        );
+        assert!(
+            unscoped.try_recv().is_err(),
+            "a 2026-07-28 peer gets no unscoped tools/list_changed"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+
+        subscription.cancel().await.unwrap();
+        wait_for_subscribers(&bridge, 0, Duration::from_secs(2)).await;
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_2026_07_28_without_listen_gets_no_unscoped_list_changed() {
+        use std::time::Duration;
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), unscoped.recv())
+                .await
+                .is_err(),
+            "a 2026-07-28 peer without subscriptions/listen gets no unscoped notification"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_2025_06_18_still_gets_one_unscoped_list_changed() {
+        use std::time::Duration;
+
+        use rmcp::{
+            ServiceExt,
+            model::{ClientConfig, ErrorCode, ProtocolVersion, SubscriptionFilter},
+            service::ServiceError,
+        };
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        #[derive(Clone)]
+        struct Legacy2025Client {
+            notified: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+
+        impl rmcp::ClientHandler for Legacy2025Client {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.protocol_version = ProtocolVersion::V_2025_06_18;
+                info
+            }
+
+            fn on_tool_list_changed(
+                &self,
+                _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+            ) -> impl std::future::Future<Output = ()> + Send + '_ {
+                let _ = self.notified.send(());
+                std::future::ready(())
+            }
+        }
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = Legacy2025Client { notified: tx }
+            .serve(client_io)
+            .await
+            .unwrap();
+
+        // subscriptions/listen does not exist before 2026-07-28.
         let listen_error = client
             .peer()
             .listen(SubscriptionFilter::builder().tools_list_changed().build())
@@ -2596,29 +2813,89 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(listen_error, ServiceError::McpError(ref err) if err.code == ErrorCode::METHOD_NOT_FOUND),
-            "expected METHOD_NOT_FOUND before subscriptions/listen is implemented, got {listen_error:?}"
+            "{listen_error:?}"
         );
 
-        // Unscoped Peer::notify_tool_list_changed still reaches rmcp's on_tool_list_changed
-        // fallback on a 2026-07-28 client and invalidates cached listings.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
-        fake.set_fail_init(false);
-        let result = client
-            .peer()
-            .call_tool(CallToolRequestParams::new("ads_get_errors"))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
+        recover_bridge_through_call(client.peer(), &fake).await;
 
-        tokio::time::timeout(Duration::from_secs(2), changed.recv())
+        tokio::time::timeout(Duration::from_secs(3), changed.recv())
             .await
-            .expect("unscoped notifications/tools/list_changed reaches rmcp 2026-07-28 fallback")
+            .expect("a 2025-06-18 peer still gets the unscoped tools/list_changed")
             .expect("notification channel stayed open");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), changed.recv())
+                .await
+                .is_err(),
+            "no duplicate tools/list_changed after recovery"
+        );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
             131 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_listen_is_unregistered_and_gets_nothing_after_recovery() {
+        use std::time::Duration;
+
+        use rmcp::model::SubscriptionFilter;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        let mut subscription = client
+            .peer()
+            .listen(SubscriptionFilter::builder().tools_list_changed().build())
+            .await
+            .unwrap();
+        wait_for_subscribers(&bridge, 1, Duration::from_secs(2)).await;
+
+        subscription.cancel().await.unwrap();
+        wait_for_subscribers(&bridge, 0, Duration::from_secs(2)).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        // Anything still sent for the cancelled ID would fall back to the
+        // unscoped handler; nothing may arrive.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), unscoped.recv())
+                .await
+                .is_err(),
+            "a cancelled subscription receives nothing"
+        );
+        assert!(subscription.next().await.unwrap().is_none());
+        assert_eq!(bridge.subscribers().len(), 0);
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_without_bridge_is_acknowledged_and_stays_open() {
+        use std::time::Duration;
+
+        use rmcp::model::SubscriptionFilter;
+
+        let server = MetaAdsServer::new(MetaConfig::for_test(
+            "https://graph.facebook.com/v27.0",
+            None,
+        ))
+        .unwrap();
+        assert!(server.official.is_none());
+        let (client, _unscoped) = connect_2026_notified_client(server).await;
+
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+        let mut subscription = client.peer().listen(filter.clone()).await.unwrap();
+        assert_eq!(subscription.acknowledged(), &filter);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), subscription.next())
+                .await
+                .is_err(),
+            "the stream stays open until cancelled"
+        );
+        assert!(subscription.end().is_none());
+        subscription.cancel().await.unwrap();
         client.cancel().await.unwrap();
     }
 
