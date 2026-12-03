@@ -261,7 +261,8 @@ are different assets. Page uploads remain unpublished.
 
 Pair the creative with an ad set whose `destination_type` matches: `WHATSAPP`, `MESSENGER`,
 `INSTAGRAM_DIRECT`, one of the `MESSAGING_*` multi-destination values, or `PHONE_CALL`; use a
-`page` promoted object. Messaging and call buttons are not available on flexible-image or catalog
+`page` promoted object. For click-to-WhatsApp, add `whatsapp_phone_number` (international digits,
+optional leading `+`) when the Page has more than one WhatsApp number. Messaging and call buttons are not available on flexible-image or catalog
 creatives. WhatsApp Business account administration fields stay out of scope.
 
 `display_link` sets the link shown in the ad (`link_data.caption` for image and carousel,
