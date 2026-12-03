@@ -186,16 +186,16 @@ pub(crate) fn partnership_ad_code_field(remaining: Option<&[&str]>, key: &str) -
 
 /// Prefixes of Meta (`EAA`) and Instagram (`IGAA`, `IGQV`, `IGQW`) user
 /// access tokens; a partnership ad code never starts with them.
-const ACCESS_TOKEN_PREFIXES: [&str; 3] = ["IGAA", "IGQV", "IGQW"];
+/// Any value with one of these prefixes is refused, whatever its length.
+const ACCESS_TOKEN_PREFIXES: [&str; 4] = ["EAA", "IGAA", "IGQV", "IGQW"];
 
 /// Normalize a creator's partnership ad code: a short opaque code, never an
 /// access token, URL, or credential assignment.
 pub(crate) fn partnership_ad_code(raw: &str) -> Option<String> {
     let code = raw.trim();
-    let looks_like_access_token = (code.len() >= 32 && code.starts_with("EAA"))
-        || ACCESS_TOKEN_PREFIXES
-            .iter()
-            .any(|prefix| code.starts_with(prefix));
+    let looks_like_access_token = ACCESS_TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| code.starts_with(prefix));
     (!code.is_empty()
         && code.chars().count() <= MAX_PARTNERSHIP_AD_CODE_CHARS
         && code
@@ -414,6 +414,11 @@ mod tests {
             "token=abc",
             "https://example.test/code",
             &format!("EAA{}", "x".repeat(40)),
+            // Short EAA values are refused too, whatever their length.
+            "EAA",
+            "EAAB",
+            "EAAxyz123",
+            &format!("EAA{}", "x".repeat(28)),
             "IGAAshort",
             &format!("IGQV{}", "x".repeat(40)),
             &format!("IGQW{}", "x".repeat(40)),

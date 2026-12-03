@@ -2535,7 +2535,9 @@ fn placement_exclusions(
 /// `call_to_action` inside `link_data` / `video_data`. A messaging button
 /// (`app_destination` set) sends only `{"app_destination": ...}` as its value,
 /// as in Meta's v27 click-to-WhatsApp, Messenger and Instagram Direct guides;
-/// the ad's link stays in `link_data.link`.
+/// the ad's link stays in `link_data.link`. A video's `display_link`
+/// (`value.link_caption`) has no place in that value, so it is refused with a
+/// messaging button rather than dropped silently.
 fn raw_call_to_action(
     input: Option<&CreativeCallToAction>,
     link: &str,
@@ -2545,6 +2547,12 @@ fn raw_call_to_action(
         .map(|input| {
             let mut raw = call_to_action_with_link(input, Some(link.to_owned()), link_caption)?;
             if raw.value.app_destination.is_some() {
+                if raw.value.link_caption.is_some() {
+                    return Err(PublicError::invalid_input(
+                        "display_link is not used with a messaging button (call_to_action.app_destination)",
+                        "Remove display_link or use a non-messaging button",
+                    ));
+                }
                 raw.value.link = None;
             }
             Ok(raw)
@@ -3971,6 +3979,34 @@ mod tests {
                 image_with_cta("https://example.com/offer", json!({"button": "SHOP_NOW"}));
             image["display_link"] = json!(display);
             assert!(creative_from(image).is_err(), "{display} must be refused");
+        }
+    }
+
+    #[test]
+    fn video_messaging_button_refuses_display_link_and_sends_only_app_destination() {
+        for cta in [
+            json!({"button": "WHATSAPP_MESSAGE"}),
+            json!({"button": "MESSAGE_PAGE", "app_destination": "MESSENGER"}),
+            json!({"button": "INSTAGRAM_MESSAGE"}),
+        ] {
+            let error = creative_from(video_content(json!({
+                "thumbnail_image_hash": "abc",
+                "call_to_action": cta.clone(),
+                "display_link": "example.com/watch",
+            })))
+            .unwrap_err();
+            assert!(error.message.contains("display_link"), "{cta}: {error:?}");
+
+            let story = story_of(
+                &creative_from(video_content(json!({
+                    "thumbnail_image_hash": "abc",
+                    "call_to_action": cta.clone(),
+                })))
+                .unwrap(),
+            );
+            let value = &story["video_data"]["call_to_action"]["value"];
+            let keys = value.as_object().unwrap().keys().collect::<Vec<_>>();
+            assert_eq!(keys, ["app_destination"], "{cta}: {value}");
         }
     }
 

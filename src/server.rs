@@ -1758,20 +1758,23 @@ impl ServerHandler for MetaAdsServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let name = self.usage.is_some().then(|| request.name.to_string());
+        let response = self.dispatch_tool(request, context).await;
         // Only tools this process actually serves are counted; unknown or
-        // filtered-out names are never recorded.
-        let usage = self.usage.as_ref().and_then(|log| {
-            let served = self.tool_router.has_route(&request.name)
+        // filtered-out names, and official writes the bridge hid or refused
+        // as unlisted, are never recorded. Decided after dispatch so the
+        // bridge's prepared tool list is known.
+        let usage = self.usage.as_ref().zip(name).and_then(|(log, name)| {
+            let served = self.tool_router.has_route(&name)
                 || self
                     .official
                     .as_ref()
-                    .is_some_and(|official| official.exposes(&request.name));
+                    .is_some_and(|official| official.serves(&name));
             served
-                .then(|| crate::toolsets::toolset_of(&request.name))
+                .then(|| crate::toolsets::toolset_of(&name))
                 .flatten()
-                .map(|toolset| (log, request.name.to_string(), toolset))
+                .map(|toolset| (log, name, toolset))
         });
-        let response = self.dispatch_tool(request, context).await;
         if let Some((log, tool, toolset)) = usage {
             let ok = match &response {
                 Ok(rmcp::model::CallToolResponse::Complete(result)) => {
@@ -3093,6 +3096,78 @@ mod tests {
         ] {
             assert!(!contents.contains(secret), "{secret} leaked: {contents}");
         }
+        drop(client);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn official_write_hidden_by_prepare_tool_is_not_counted() {
+        use crate::official_bridge::tests::{FAKE_TOKEN, FakeOfficial};
+
+        let dir = crate::usage_log::tests::temp_dir("hidden-write");
+        let path = dir.join("usage.jsonl");
+        let fake = FakeOfficial::start().await;
+        fake.set_clashing_write("ads_pixel_event_create");
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("http://127.0.0.1:9/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url)
+                .with_official_writes()
+                .with_usage_log(path.clone()),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+        let ack = |value: serde_json::Value| {
+            let mut arguments = value.as_object().cloned().unwrap();
+            arguments.insert(
+                "apply_acknowledgement".to_owned(),
+                serde_json::json!("APPLY_LIVE_META_ADS_CHANGES"),
+            );
+            arguments
+        };
+
+        // Hidden write first: it must not be counted even before any listing.
+        let hidden = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_pixel_event_create")
+                    .with_arguments(ack(serde_json::json!({ "pixel_id": "1" }))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden.is_error, Some(true), "{hidden:?}");
+        let listed = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_pixel_event_update")
+                    .with_arguments(ack(serde_json::json!({ "pixel_id": "1" }))),
+            )
+            .await
+            .unwrap();
+        assert_ne!(listed.is_error, Some(true), "{listed:?}");
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                if contents.lines().count() >= 1 {
+                    break contents;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("usage lines must be written");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let contents = std::fs::read_to_string(&path).unwrap_or(contents);
+        let tools = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["tool"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tools,
+            [serde_json::json!("ads_pixel_event_update")],
+            "{contents}"
+        );
         drop(client);
         let _ = std::fs::remove_dir_all(dir);
     }

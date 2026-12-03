@@ -124,16 +124,24 @@ tokens or error text, and nothing is sent anywhere. Unknown tool names are not r
 | `off`, `0`, `false`, `no` | Nothing is recorded |
 | an absolute file path | That file (a relative path disables the log with a startup warning) |
 
-Several server processes can share the file. Writing stops once it reaches 20 MiB (delete it to
-start over), and a write failure never affects the tool call. To summarize it:
+Several server processes can share the file. Writing stops once it reaches about 20 MiB (delete it
+to start over); the limit is approximate, since processes do not lock the file and each one checks
+the size just before its own write, so it can be exceeded by a few lines. Only a regular file is
+used: a FIFO, device or directory at that path is refused. Lines are written by one background
+thread per process; if that thread falls behind by about a thousand calls, new lines are dropped.
+A write failure never affects the tool call. To summarize it:
 
 ```sh
 armavita-meta-ads-mcp --usage-report            # last 30 days
 armavita-meta-ads-mcp --usage-report --days 90
 ```
 
-The report shows total calls, calls and tools used per group, the most used tools, the groups
-with no use, and a suggested `META_ADS_TOOLSETS` with only the used groups (plus `core`).
+The report covers the last N UTC days up to today (lines with an invalid or future date are
+ignored) and shows total calls, calls and tools used per group, the most used tools, the groups
+with no use, and a suggested `META_ADS_TOOLSETS` with only the used groups (plus `core`). Calls to
+tools this version no longer has are summed as "unknown or retired tools" without their names.
+When the file has reached the size limit, the report says so and makes no `META_ADS_TOOLSETS`
+suggestion, since later calls were not recorded. It reads at most the first 25 MiB.
 
 ## Native diagnostics
 
@@ -297,7 +305,9 @@ More `create_ad_creative` kinds (Graph v27):
 
 Messaging buttons (`WHATSAPP_MESSAGE`, `MESSAGE_PAGE`, `INSTAGRAM_MESSAGE`, or any button with
 `app_destination`) inside `link_data`/`video_data` send only `{"app_destination": ...}` as the
-button value; the link stays in `link_data.link`.
+button value; the link stays in `link_data.link`. A video's `display_link` (sent as
+`value.link_caption`) cannot go with a messaging button: the call is refused, so remove
+`display_link` or use a non-messaging button.
 
 Validate each of these kinds with `build_mutation_plan` (validate_only) before its first live use.
 

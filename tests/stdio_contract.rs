@@ -45,17 +45,43 @@ fn invalid_cli_arguments_are_not_echoed_into_diagnostics() {
     assert!(!diagnostics.contains("synthetic-sensitive-value"));
 }
 
+/// Today's UTC date as `YYYY-MM-DD` (same algorithm as the server's log).
+fn today_utc() -> String {
+    let days = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 86_400,
+    )
+    .unwrap();
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 #[test]
 fn usage_report_reads_the_configured_log_and_suggests_toolsets() {
     let dir = std::env::temp_dir().join(format!("armavita-usage-cli-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let log = dir.join("usage.jsonl");
-    // A far-future day stays inside any window that ends today or later.
+    // Only today's line is in the window: a future day and an old day are not.
+    let today = today_utc();
     fs::write(
         &log,
-        "{\"day\":\"2999-01-01\",\"tool\":\"list_campaigns\",\"toolset\":\"core\",\"ok\":true}\n\
-         not json\n\
-         {\"day\":\"1999-01-01\",\"tool\":\"list_insights\",\"toolset\":\"insights\",\"ok\":true}\n",
+        format!(
+            "{{\"day\":\"{today}\",\"tool\":\"list_campaigns\",\"toolset\":\"core\",\"ok\":true}}\n\
+             {{\"day\":\"2999-01-01\",\"tool\":\"list_ads\",\"toolset\":\"core\",\"ok\":true}}\n\
+             not json\n\
+             {{\"day\":\"1999-01-01\",\"tool\":\"list_insights\",\"toolset\":\"insights\",\"ok\":true}}\n"
+        ),
     )
     .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_armavita-meta-ads-mcp"))
@@ -68,6 +94,7 @@ fn usage_report_reads_the_configured_log_and_suggests_toolsets() {
     assert!(output.status.success(), "{report}");
     assert!(report.contains("Total calls: 1 (0 failed)"), "{report}");
     assert!(report.contains("list_campaigns (core)"), "{report}");
+    assert!(!report.contains("list_ads"), "{report}");
     assert!(
         report.contains("Toolsets with no use: insights,"),
         "{report}"

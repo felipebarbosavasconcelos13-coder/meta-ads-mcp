@@ -250,6 +250,9 @@ struct BridgeState {
     /// Set when a `tools/list` returned empty due to bridge failure or a broken
     /// session; cleared on any transition to `Ready` with a list-changed notice.
     listing_incomplete: bool,
+    /// Writes in the last successfully prepared tool list; kept across a broken
+    /// session so a write whose outcome is unknown still counts as served.
+    prepared_writes: Vec<String>,
 }
 
 /// The client that last listed tools and the protocol its request used.
@@ -352,6 +355,7 @@ impl OfficialBridge {
                     connection: State::Idle,
                     listing_peer: None,
                     listing_incomplete: false,
+                    prepared_writes: Vec::new(),
                 }),
                 connecting: tokio::sync::Mutex::new(()),
                 reconnecting: AtomicBool::new(false),
@@ -374,6 +378,22 @@ impl OfficialBridge {
     /// Whether this bridge lists and forwards `name` in its configuration.
     pub(crate) fn exposes(&self, name: &str) -> bool {
         is_exposed(name, self.writes_enabled)
+    }
+
+    /// The same decision [`Self::call`] makes before forwarding: exposed, and
+    /// for a write also present in the last prepared tool list (a write that
+    /// `prepare_tool` hid, or one never listed, is not served).
+    pub(crate) fn serves(&self, name: &str) -> bool {
+        if !self.exposes(name) {
+            return false;
+        }
+        if !is_write_allowlisted(name) {
+            return true;
+        }
+        lock(&self.inner.state)
+            .prepared_writes
+            .iter()
+            .any(|write| write == name)
     }
 
     /// The allowlisted remote tools, connecting if needed. Empty when the
@@ -676,6 +696,11 @@ impl OfficialBridge {
                         tracing::info!(tools = tools.len(), "official Meta MCP bridge connected");
                     }
                     let client = Arc::new(client);
+                    state.prepared_writes = tools
+                        .iter()
+                        .filter(|tool| is_write_allowlisted(&tool.name))
+                        .map(|tool| tool.name.to_string())
+                        .collect();
                     state.connection = State::Ready {
                         client: Arc::clone(&client),
                         tools: tools.clone(),
@@ -871,7 +896,15 @@ async fn connect(
     config.max_json_response_size = MAX_RESPONSE_BYTES;
     // Keep no provider error text: it would end up in transport error logs.
     config.max_error_response_size = 0;
-    let transport = StreamableHttpClientTransport::from_config(config);
+    // rmcp's default client follows same-origin 307/308 redirects, which keep
+    // the method and body: a write could reach Meta twice. Never follow any
+    // redirect; it then fails as an unexpected status (writes: outcome unknown).
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ConnectFailure::Unavailable("http client"))?;
+    let transport = StreamableHttpClientTransport::with_client(http, config);
     let info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("armavita-meta-ads-mcp", env!("CARGO_PKG_VERSION")),
@@ -1277,11 +1310,14 @@ pub(crate) mod tests {
         "offer_report",
     ];
     const FAKE_SESSION: &str = "fake-session-1";
+    /// Same-origin target of [`CallAnswer::Redirect`].
+    const FAKE_REDIRECT_PATH: &str = "/ads-moved";
 
     /// One HTTP request seen by the fake server.
     #[derive(Clone, Debug)]
     pub(crate) struct Seen {
         pub(crate) http_method: String,
+        pub(crate) path: String,
         pub(crate) rpc_method: Option<String>,
         pub(crate) authorization: Option<String>,
         pub(crate) session: Option<String>,
@@ -1304,6 +1340,9 @@ pub(crate) mod tests {
         Sse,
         /// Sleep for this duration before answering `tools/call`.
         Delay(Duration),
+        /// HTTP 307 to another path on the same origin (method and body kept
+        /// if followed).
+        Redirect,
         /// Answer `tools/call` with a tool-level error (`isError: true`).
         ToolError {
             text: &'static str,
@@ -1487,11 +1526,9 @@ pub(crate) mod tests {
                 .find(|(name, _)| name == wanted)
                 .map(|(_, value)| value.clone())
         };
-        let http_method = request_line
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let mut request_parts = request_line.split_whitespace();
+        let http_method = request_parts.next().unwrap_or_default().to_owned();
+        let path = request_parts.next().unwrap_or_default().to_owned();
         let body = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
         let rpc_method = body
             .get("method")
@@ -1499,6 +1536,7 @@ pub(crate) mod tests {
             .map(str::to_owned);
         shared.seen.lock().unwrap().push(Seen {
             http_method: http_method.clone(),
+            path: path.clone(),
             rpc_method: rpc_method.clone(),
             authorization: header("authorization"),
             session: header("mcp-session-id"),
@@ -1622,6 +1660,15 @@ pub(crate) mod tests {
                     }
                     Some(CallAnswer::SessionExpired) => {
                         return write_response(&mut socket, "404 Not Found", "", "").await;
+                    }
+                    Some(CallAnswer::Redirect) => {
+                        return write_response(
+                            &mut socket,
+                            "307 Temporary Redirect",
+                            &format!("Location: {FAKE_REDIRECT_PATH}\r\n"),
+                            "",
+                        )
+                        .await;
                     }
                     Some(CallAnswer::Sse) => {
                         let result = json!({
@@ -2630,6 +2677,74 @@ pub(crate) mod tests {
         assert_eq!(fake.rpc_count("tools/call"), 1, "a write is never resent");
         assert_eq!(fake.rpc_count("initialize"), 1, "no reconnect to resend");
         assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn redirected_write_is_outcome_unknown_and_never_followed() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Redirect; 3]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let result = bridge
+            .call(
+                "ads_pixel_event_create",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_OUTCOME_UNKNOWN")
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1, "a write is never resent");
+        assert!(
+            fake.seen()
+                .iter()
+                .all(|request| request.path != FAKE_REDIRECT_PATH),
+            "the redirect target must receive nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirected_read_is_not_followed() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Redirect; 4]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            fake.seen()
+                .iter()
+                .all(|request| request.path != FAKE_REDIRECT_PATH),
+            "the redirect target must receive nothing"
+        );
+        assert!(fake.rpc_count("tools/call") <= 2);
+    }
+
+    #[tokio::test]
+    async fn serves_matches_the_prepared_list_for_writes() {
+        let fake = FakeOfficial::start().await;
+        fake.set_clashing_write("ads_pixel_event_create");
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+        // Before any listing no write is known to be served; reads are.
+        assert!(!bridge.serves("ads_pixel_event_update"));
+        assert!(bridge.serves("ads_get_errors"));
+
+        let _ = bridge.tools().await;
+        assert!(bridge.serves("ads_pixel_event_update"));
+        assert!(
+            !bridge.serves("ads_pixel_event_create"),
+            "hidden by prepare_tool"
+        );
+        assert!(!bridge.serves("ads_log_ui_interaction"));
+        assert!(!bridge.serves("not_a_tool"));
+
+        let read_only = OfficialBridge::new(fake.url.clone(), token());
+        let _ = read_only.tools().await;
+        assert!(!read_only.serves("ads_pixel_event_update"), "writes off");
     }
 
     #[tokio::test]
