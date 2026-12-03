@@ -8,7 +8,14 @@
 //! never logs headers or the token, keeps no HTTP error bodies, and reports
 //! failures without provider text.
 
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use rmcp::{
     RoleClient, RoleServer, ServiceExt,
@@ -64,15 +71,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// After a failed connection, listings wait this long before trying again.
 const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Background reconnect attempts after an incomplete listing stop after ~30 minutes.
+const BACKGROUND_RETRY_WINDOW: Duration = Duration::from_secs(30 * 60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) fn is_allowlisted(name: &str) -> bool {
+pub(crate) fn is_read_allowlisted(name: &str) -> bool {
     READ_ALLOWLIST.contains(&name)
 }
 
-/// Only read-only tools may be sent twice after a transport failure.
+/// Tools currently exposed by the bridge. Phase 1 is read-only; when phase 2
+/// writes are added behind `META_ADS_OFFICIAL_WRITES=on`, this list will grow
+/// while [`READ_ALLOWLIST`] stays strictly read-only.
+pub(crate) fn is_allowlisted(name: &str) -> bool {
+    is_read_allowlisted(name)
+}
+
+/// Only read-only tools on [`READ_ALLOWLIST`] may be sent twice after a
+/// transport failure. Phase 2 write tools must NEVER be allowed to retry: a
+/// dropped connection can happen after Meta has already applied a mutation.
 fn retry_is_safe(name: &str) -> bool {
-    READ_ALLOWLIST.contains(&name)
+    is_read_allowlisted(name)
 }
 
 /// Resolve the bridge URL from the environment. `None` disables the bridge.
@@ -126,14 +144,27 @@ fn url_is_safe(raw: &str) -> bool {
 type Client = RunningService<RoleClient, ClientConfig>;
 
 enum State {
+    /// Never tried to connect yet; only this initial listing waits on the handshake.
     Idle,
     Ready {
         client: Arc<Client>,
         tools: Vec<Tool>,
     },
+    /// A previously active session broke and was dropped; listings answer at
+    /// once and reconnect in the background instead of blocking like `Idle`.
+    Broken,
     Failed {
         at: Instant,
     },
+}
+
+struct BridgeState {
+    connection: State,
+    /// Last MCP server peer seen during a `tools/list` request.
+    listing_peer: Option<Peer<RoleServer>>,
+    /// Set when a `tools/list` returned empty due to bridge failure or a broken
+    /// session; cleared on any transition to `Ready` with a list-changed notice.
+    listing_incomplete: bool,
 }
 
 #[derive(Clone)]
@@ -145,9 +176,16 @@ struct Inner {
     url: String,
     token: Option<AccessToken>,
     /// Held only briefly; never across network I/O.
-    state: std::sync::Mutex<State>,
+    state: std::sync::Mutex<BridgeState>,
     /// Serializes connection attempts so only one handshake runs at a time.
     connecting: tokio::sync::Mutex<()>,
+    /// Ensures at most one background reconnect loop runs at a time.
+    reconnecting: AtomicBool,
+    /// Wakes the background reconnect loop when the bridge state changes.
+    state_changed: tokio::sync::Notify,
+    connect_timeout: Duration,
+    retry_cooldown: Duration,
+    background_retry_window: Duration,
 }
 
 impl std::fmt::Debug for OfficialBridge {
@@ -166,8 +204,9 @@ enum BridgeError {
 }
 
 /// What the cached state says without touching the network.
+#[cfg(test)]
 enum Snapshot {
-    Ready(Arc<Client>, Vec<Tool>),
+    Ready,
     NeverTried,
     CoolingDown,
     RetryDue,
@@ -175,18 +214,44 @@ enum Snapshot {
 
 impl OfficialBridge {
     pub(crate) fn new(url: String, token: Option<AccessToken>) -> Self {
+        Self::with_timings(
+            url,
+            token,
+            CONNECT_TIMEOUT,
+            RETRY_COOLDOWN,
+            BACKGROUND_RETRY_WINDOW,
+        )
+    }
+
+    pub(crate) fn with_timings(
+        url: String,
+        token: Option<AccessToken>,
+        connect_timeout: Duration,
+        retry_cooldown: Duration,
+        background_retry_window: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 url,
                 token,
-                state: std::sync::Mutex::new(State::Idle),
+                state: std::sync::Mutex::new(BridgeState {
+                    connection: State::Idle,
+                    listing_peer: None,
+                    listing_incomplete: false,
+                }),
                 connecting: tokio::sync::Mutex::new(()),
+                reconnecting: AtomicBool::new(false),
+                state_changed: tokio::sync::Notify::new(),
+                connect_timeout,
+                retry_cooldown,
+                background_retry_window,
             }),
         }
     }
 
     /// The allowlisted remote tools, connecting if needed. Empty when the
     /// official server cannot be reached; the local server keeps working.
+    #[cfg(test)]
     pub(crate) async fn tools(&self) -> Vec<Tool> {
         match self.connected(false).await {
             Ok((_, tools)) => tools,
@@ -195,22 +260,62 @@ impl OfficialBridge {
     }
 
     /// Tools for a `tools/list` answer. Only the very first listing waits for
-    /// the handshake; after a failure the listing returns at once and a
-    /// background reconnect tells the client when the tools come back.
+    /// the handshake; after a failure or a dropped session the listing returns
+    /// at once and a single background reconnect loop notifies the client when
+    /// the tools come back.
     pub(crate) async fn tools_for_listing(&self, peer: Peer<RoleServer>) -> Vec<Tool> {
-        match self.snapshot() {
-            Snapshot::Ready(_, tools) => tools,
-            Snapshot::NeverTried => self.tools().await,
-            Snapshot::CoolingDown => Vec::new(),
-            Snapshot::RetryDue => {
-                let bridge = self.clone();
-                tokio::spawn(async move {
-                    if bridge.connected(false).await.is_ok()
-                        && peer.notify_tool_list_changed().await.is_err()
-                    {
-                        tracing::warn!("could not announce the official MCP tools to the client");
+        {
+            let mut state = lock(&self.inner.state);
+            state.listing_peer = Some(peer);
+            match &state.connection {
+                State::Ready { client, tools } if session_alive(client) => {
+                    let tools = tools.clone();
+                    state.listing_incomplete = false;
+                    return tools;
+                }
+                State::Idle => {}
+                State::Failed { .. } | State::Broken | State::Ready { .. } => {
+                    let wake_existing =
+                        matches!(&state.connection, State::Broken | State::Ready { .. });
+                    state.listing_incomplete = true;
+                    let start_loop = self.inner.token.is_some()
+                        && self
+                            .inner
+                            .reconnecting
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok();
+                    drop(state);
+                    if start_loop {
+                        self.spawn_reconnect_loop();
+                    } else if wake_existing {
+                        self.inner.state_changed.notify_waiters();
                     }
-                });
+                    return Vec::new();
+                }
+            }
+        }
+        match self.connected(false).await {
+            Ok((_, tools)) => tools,
+            Err(BridgeError::NoToken) => Vec::new(),
+            Err(BridgeError::Unavailable) => {
+                let start_loop = {
+                    let mut state = lock(&self.inner.state);
+                    if let State::Ready { client, tools } = &state.connection
+                        && session_alive(client)
+                    {
+                        let tools = tools.clone();
+                        state.listing_incomplete = false;
+                        return tools;
+                    }
+                    state.listing_incomplete = true;
+                    self.inner
+                        .reconnecting
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                };
+                if start_loop {
+                    self.spawn_reconnect_loop();
+                }
                 Vec::new()
             }
         }
@@ -306,15 +411,21 @@ impl OfficialBridge {
         error_result(unavailable_error())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reconnecting(&self) -> bool {
+        self.inner.reconnecting.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn snapshot(&self) -> Snapshot {
         let state = lock(&self.inner.state);
-        match &*state {
-            State::Ready { client, tools } if session_alive(client) => {
-                Snapshot::Ready(Arc::clone(client), tools.clone())
+        match &state.connection {
+            State::Ready { client, .. } if session_alive(client) => Snapshot::Ready,
+            State::Failed { at } if at.elapsed() < self.inner.retry_cooldown => {
+                Snapshot::CoolingDown
             }
-            State::Failed { at } if at.elapsed() < RETRY_COOLDOWN => Snapshot::CoolingDown,
             State::Idle => Snapshot::NeverTried,
-            _ => Snapshot::RetryDue,
+            State::Broken | State::Failed { .. } | State::Ready { .. } => Snapshot::RetryDue,
         }
     }
 
@@ -325,55 +436,192 @@ impl OfficialBridge {
         let Some(token) = &self.inner.token else {
             return Err(BridgeError::NoToken);
         };
-        let _gate = self.inner.connecting.lock().await;
+        // Record when this caller started waiting for the connection gate so
+        // concurrent callers queued behind a fresh failure fail immediately
+        // instead of stacking another full connect timeout each.
+        let requested_at = Instant::now();
+        let gate = self.inner.connecting.lock().await;
         // Another task may have connected or failed while this one waited.
-        match self.snapshot() {
-            Snapshot::Ready(client, tools) => return Ok((client, tools)),
-            Snapshot::CoolingDown if !ignore_cooldown => return Err(BridgeError::Unavailable),
-            _ => {}
-        }
-        let outcome = tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.inner.url, token)).await;
-        let mut state = lock(&self.inner.state);
-        match outcome {
-            Ok(Ok((client, tools))) => {
-                if tools.is_empty() {
-                    tracing::warn!("official Meta MCP lists none of the allowlisted tools");
-                } else {
-                    tracing::info!(tools = tools.len(), "official Meta MCP bridge connected");
+        {
+            let state = lock(&self.inner.state);
+            match &state.connection {
+                State::Ready { client, tools } if session_alive(client) => {
+                    return Ok((Arc::clone(client), tools.clone()));
                 }
-                let client = Arc::new(client);
-                *state = State::Ready {
-                    client: Arc::clone(&client),
-                    tools: tools.clone(),
-                };
-                Ok((client, tools))
-            }
-            Ok(Err(kind)) => {
-                tracing::warn!(
-                    reason = kind,
-                    "official Meta MCP unavailable; its tools are hidden"
-                );
-                *state = State::Failed { at: Instant::now() };
-                Err(BridgeError::Unavailable)
-            }
-            Err(_) => {
-                tracing::warn!("official Meta MCP connection timed out; its tools are hidden");
-                *state = State::Failed { at: Instant::now() };
-                Err(BridgeError::Unavailable)
+                State::Failed { at } if *at >= requested_at => {
+                    return Err(BridgeError::Unavailable);
+                }
+                State::Failed { at }
+                    if !ignore_cooldown && at.elapsed() < self.inner.retry_cooldown =>
+                {
+                    return Err(BridgeError::Unavailable);
+                }
+                _ => {}
             }
         }
+        let outcome =
+            tokio::time::timeout(self.inner.connect_timeout, connect(&self.inner.url, token)).await;
+        let (result, notify_peer) = {
+            let mut state = lock(&self.inner.state);
+            match outcome {
+                Ok(Ok((client, tools))) => {
+                    if tools.is_empty() {
+                        tracing::warn!("official Meta MCP lists none of the allowlisted tools");
+                    } else {
+                        tracing::info!(tools = tools.len(), "official Meta MCP bridge connected");
+                    }
+                    let client = Arc::new(client);
+                    state.connection = State::Ready {
+                        client: Arc::clone(&client),
+                        tools: tools.clone(),
+                    };
+                    let peer = if state.listing_incomplete {
+                        state.listing_incomplete = false;
+                        state.listing_peer.clone()
+                    } else {
+                        None
+                    };
+                    (Ok((client, tools)), peer)
+                }
+                Ok(Err(kind)) => {
+                    tracing::warn!(
+                        reason = kind,
+                        "official Meta MCP unavailable; its tools are hidden"
+                    );
+                    state.connection = State::Failed { at: Instant::now() };
+                    (Err(BridgeError::Unavailable), None)
+                }
+                Err(_) => {
+                    tracing::warn!("official Meta MCP connection timed out; its tools are hidden");
+                    state.connection = State::Failed { at: Instant::now() };
+                    (Err(BridgeError::Unavailable), None)
+                }
+            }
+        };
+        drop(gate);
+        if result.is_ok() {
+            self.inner.state_changed.notify_waiters();
+        }
+        if let Some(peer) = notify_peer {
+            tokio::spawn(async move {
+                if peer.notify_tool_list_changed().await.is_err() {
+                    tracing::warn!("could not announce the official MCP tools to the client");
+                }
+            });
+        }
+        result
     }
 
-    /// Drop a broken session so the next use reconnects.
+    fn spawn_reconnect_loop(&self) {
+        enum NextStep {
+            TryNow,
+            SleepUntil(Instant),
+            Stop,
+        }
+
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            let mut guard = ReconnectGuard::new(&bridge.inner.reconnecting);
+            let deadline = Instant::now() + bridge.inner.background_retry_window;
+            let mut attempted = false;
+            loop {
+                let notified = bridge.inner.state_changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let step = {
+                    let state = lock(&bridge.inner.state);
+                    let peer_closed = state
+                        .listing_peer
+                        .as_ref()
+                        .is_some_and(Peer::is_transport_closed);
+                    let ready = matches!(
+                        &state.connection,
+                        State::Ready { client, .. } if session_alive(client)
+                    );
+                    if ready || peer_closed || !state.listing_incomplete {
+                        guard.release_locked(&state);
+                        NextStep::Stop
+                    } else if let State::Failed { at } = &state.connection {
+                        let retry_at = *at + bridge.inner.retry_cooldown;
+                        let now = Instant::now();
+                        if retry_at > now {
+                            if retry_at > deadline {
+                                guard.release_locked(&state);
+                                NextStep::Stop
+                            } else {
+                                NextStep::SleepUntil(retry_at)
+                            }
+                        } else if attempted && now > deadline {
+                            guard.release_locked(&state);
+                            NextStep::Stop
+                        } else {
+                            NextStep::TryNow
+                        }
+                    } else if attempted && Instant::now() > deadline {
+                        guard.release_locked(&state);
+                        NextStep::Stop
+                    } else {
+                        NextStep::TryNow
+                    }
+                };
+
+                match step {
+                    NextStep::Stop => return,
+                    NextStep::SleepUntil(retry_at) => {
+                        let _ = tokio::time::timeout_at(retry_at, notified).await;
+                    }
+                    NextStep::TryNow => {
+                        attempted = true;
+                        if matches!(bridge.connected(false).await, Err(BridgeError::NoToken)) {
+                            let state = lock(&bridge.inner.state);
+                            guard.release_locked(&state);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Drop a broken session so the next use reconnects without blocking listings.
     fn reset(&self, broken: &Arc<Client>) {
         let mut state = lock(&self.inner.state);
-        if matches!(&*state, State::Ready { client, .. } if Arc::ptr_eq(client, broken)) {
-            *state = State::Idle;
+        if matches!(&state.connection, State::Ready { client, .. } if Arc::ptr_eq(client, broken)) {
+            state.connection = State::Broken;
         }
     }
 }
 
-fn lock(state: &std::sync::Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+struct ReconnectGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> ReconnectGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        Self { flag, armed: true }
+    }
+
+    /// Release the flag while holding `Inner::state` so a racing listing
+    /// cannot miss the transition from running to idle.
+    fn release_locked(&mut self, _state_guard: &std::sync::MutexGuard<'_, BridgeState>) {
+        if self.armed {
+            self.armed = false;
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ReconnectGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn lock(state: &std::sync::Mutex<BridgeState>) -> std::sync::MutexGuard<'_, BridgeState> {
     // A panic while holding this lock cannot leave the state half-written.
     state
         .lock()
@@ -456,7 +704,10 @@ fn error_result(error: PublicError) -> CallToolResult {
 pub(crate) mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
         time::Duration,
     };
 
@@ -470,7 +721,7 @@ pub(crate) mod tests {
 
     use super::{
         BridgeError, DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST, Snapshot,
-        is_allowlisted, official_url,
+        is_allowlisted, is_read_allowlisted, official_url, retry_is_safe,
     };
     use crate::config::MetaConfig;
 
@@ -515,6 +766,8 @@ pub(crate) mod tests {
     struct Shared {
         seen: Arc<Mutex<Vec<Seen>>>,
         plan: Arc<Mutex<VecDeque<CallAnswer>>>,
+        fail_init: Arc<AtomicBool>,
+        init_delay_ms: Arc<AtomicU64>,
     }
 
     /// Minimal Streamable HTTP MCP server on loopback: JSON responses only,
@@ -550,6 +803,17 @@ pub(crate) mod tests {
                 }
             });
             Self { url, shared, task }
+        }
+
+        pub(crate) fn set_fail_init(&self, fail: bool) {
+            self.shared.fail_init.store(fail, Ordering::Release);
+        }
+
+        pub(crate) fn set_init_delay(&self, delay: Duration) {
+            self.shared.init_delay_ms.store(
+                u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                Ordering::Release,
+            );
         }
 
         pub(crate) fn rpc_count(&self, method: &str) -> usize {
@@ -664,11 +928,20 @@ pub(crate) mod tests {
             return write_response(&mut socket, "202 Accepted", "", "").await;
         };
         let result = match rpc_method.as_deref() {
-            Some("initialize") => json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "fake-official", "version": "0.0.0" }
-            }),
+            Some("initialize") => {
+                let delay_ms = shared.init_delay_ms.load(Ordering::Acquire);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if shared.fail_init.load(Ordering::Acquire) {
+                    return write_response(&mut socket, "503 Service Unavailable", "", "").await;
+                }
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "fake-official", "version": "0.0.0" }
+                })
+            }
             Some("tools/list") => {
                 let tools = FAKE_ALLOWED
                     .iter()
@@ -951,7 +1224,7 @@ pub(crate) mod tests {
         assert_eq!(fake.rpc_count("tools/call"), 1);
         assert_eq!(fake.rpc_count("initialize"), 1);
         // The session survives a JSON-RPC rejection.
-        assert!(matches!(bridge.snapshot(), Snapshot::Ready(..)));
+        assert!(matches!(bridge.snapshot(), Snapshot::Ready));
     }
 
     #[tokio::test]
@@ -964,7 +1237,7 @@ pub(crate) mod tests {
         assert_eq!(error_code(&result).as_deref(), Some("AUTH_REQUIRED"));
         assert_eq!(fake.rpc_count("tools/call"), 1, "no retry on 401");
         assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
-        assert!(matches!(bridge.snapshot(), Snapshot::NeverTried));
+        assert!(matches!(bridge.snapshot(), Snapshot::RetryDue));
     }
 
     #[tokio::test]
@@ -1039,21 +1312,69 @@ pub(crate) mod tests {
         let result = bridge.call("ads_get_errors", None).await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
         assert_eq!(fake.rpc_count("tools/call"), 1);
-        assert!(matches!(bridge.snapshot(), Snapshot::Ready(..)));
+        assert!(matches!(bridge.snapshot(), Snapshot::Ready));
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_fail_fast_behind_a_fresh_connect_failure() {
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        fake.set_init_delay(Duration::from_millis(250));
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let started = tokio::time::Instant::now();
+        let (first, second, third) = tokio::join!(
+            bridge.call("ads_get_opportunity_score", None),
+            bridge.call("ads_get_errors", None),
+            bridge.call("ads_insights_performance_trend", None),
+        );
+        let elapsed = started.elapsed();
+
+        for result in [&first, &second, &third] {
+            assert_eq!(
+                error_code(result).as_deref(),
+                Some("OFFICIAL_MCP_UNAVAILABLE")
+            );
+        }
+        assert_eq!(
+            fake.rpc_count("initialize"),
+            1,
+            "concurrent callers queued behind a fresh failure must not start new handshakes"
+        );
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "expected a single handshake round trip, took {elapsed:?}"
+        );
     }
 
     #[test]
     fn allowlist_is_read_only_phase_one() {
         assert_eq!(READ_ALLOWLIST.len(), 24);
-        assert!(is_allowlisted("ads_get_opportunity_score"));
+        for name in READ_ALLOWLIST {
+            assert!(is_read_allowlisted(name), "{name}");
+            assert!(is_allowlisted(name), "{name}");
+            assert!(retry_is_safe(name), "{name}");
+        }
+        // Phase 2 writes and blocked/local tools must never enter the read
+        // allowlist or become retryable.
         for blocked in [
-            "ads_pixel_event_delete",
+            "ads_experiment_lift_create_test",
             "ads_boost_ig_post",
+            "ads_pixel_event_create",
+            "ads_pixel_parameter_create",
+            "ads_catalog_create_video_template",
+            "ads_pixel_event_update",
+            "ads_pixel_event_delete",
+            "ads_pixel_parameter_update",
+            "ads_pixel_parameter_delete",
+            "ads_catalog_delete_video_template",
             "ads_log_ui_interaction",
             "offer_report",
             "list_campaigns",
         ] {
+            assert!(!is_read_allowlisted(blocked), "{blocked}");
             assert!(!is_allowlisted(blocked), "{blocked}");
+            assert!(!retry_is_safe(blocked), "{blocked}");
         }
     }
 }

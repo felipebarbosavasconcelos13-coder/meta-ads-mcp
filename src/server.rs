@@ -184,9 +184,9 @@ impl MetaAdsServer {
     }
 
     /// Local tools plus the allowlisted official ones. A listing after a failed
-    /// connection returns at once and the client is notified when the tools
-    /// come back. The second value is false when the bridge returned nothing,
-    /// so the list must not be cached.
+    /// connection or dropped session returns at once and the client is notified
+    /// when the tools come back. The second value is false when the bridge
+    /// returned nothing, so the list must not be cached.
     async fn listed_tools(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> (Vec<Tool>, bool) {
         let mut tools = self.tool_router.list_all();
         let Some(official) = &self.official else {
@@ -2132,6 +2132,253 @@ mod tests {
             }
         });
         ().serve(client_io).await.unwrap()
+    }
+
+    #[derive(Clone)]
+    struct ListChangedClient {
+        notified: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl rmcp::ClientHandler for ListChangedClient {
+        fn on_tool_list_changed(
+            &self,
+            _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+        ) -> impl std::future::Future<Output = ()> + Send + '_ {
+            let _ = self.notified.send(());
+            std::future::ready(())
+        }
+    }
+
+    async fn connect_notified_client(
+        server: MetaAdsServer,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, ListChangedClient>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        use rmcp::ServiceExt;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = ListChangedClient { notified: tx }
+            .serve(client_io)
+            .await
+            .unwrap();
+        (client, rx)
+    }
+
+    #[tokio::test]
+    async fn first_listing_failure_recovers_in_background_and_notifies_client() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        // First listing fails while the official server is down, returning local tools only.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+
+        // Bring the official server back up; the background task must recover and notify.
+        fake.set_fail_init(false);
+        tokio::time::timeout(Duration::from_secs(2), changed.recv())
+            .await
+            .expect("client must receive tools/list_changed once background reconnect succeeds")
+            .expect("notification channel stayed open");
+
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!bridge.is_reconnecting());
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_recovery_after_failed_listing_notifies_client_once() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(30 * 60),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+
+        // Server recovers during the 60s listing cooldown; an explicit call connects at once.
+        fake.set_fail_init(false);
+        let result = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), changed.recv())
+            .await
+            .expect("recovery via tools/call must notify tools/list_changed")
+            .expect("notification channel stayed open");
+
+        // The incomplete flag was cleared: a second call does not emit a duplicate notice.
+        let second = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(second.is_error, Some(true), "{second:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), changed.recv())
+                .await
+                .is_err(),
+            "no duplicate tools/list_changed after recovery"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        // The sleeping background loop must wake up and exit promptly once Ready.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!bridge.is_reconnecting());
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_session_listing_returns_at_once_and_notifies_after_reconnect() {
+        use std::time::Duration;
+
+        use crate::official_bridge::tests::{CallAnswer, FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::with_plan([CallAnswer::Unauthorized]).await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+
+        // 401 drops the session via reset() -> State::Broken.
+        let rejected = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(
+                "ads_get_opportunity_score",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+
+        // Slow down the next handshake so blocking would clearly exceed 500 ms.
+        fake.set_init_delay(Duration::from_millis(750));
+        let started = std::time::Instant::now();
+        let tools = client.peer().list_all_tools().await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(tools.len(), 131);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "listing after reset() must not block on handshake; took {elapsed:?}"
+        );
+
+        // Background reconnect finishes and notifies the client.
+        tokio::time::timeout(Duration::from_secs(2), changed.recv())
+            .await
+            .expect("background reconnect from Broken must notify tools/list_changed")
+            .expect("notification channel stayed open");
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_reconnect_deduplicates_and_stops_after_window() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(45),
+            Duration::from_millis(150),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        // First listing fails and schedules one background task; repeated listings do not duplicate it.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert!(bridge.is_reconnecting());
+
+        // Wait past the 150 ms retry window for the background loop to exit.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            !bridge.is_reconnecting(),
+            "background reconnect task must stop after its retry window"
+        );
+        let attempts = fake.rpc_count("initialize");
+        assert!(
+            (2..=5).contains(&attempts),
+            "expected 1 initial attempt plus bounded single-task retries, got {attempts}"
+        );
+
+        // No further attempts occur after the loop exits, and no false notification was sent.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.rpc_count("initialize"), attempts);
+        assert!(changed.try_recv().is_err());
+        client.cancel().await.unwrap();
     }
 
     #[tokio::test]

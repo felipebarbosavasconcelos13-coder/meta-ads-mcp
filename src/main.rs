@@ -2,14 +2,29 @@ use std::process::ExitCode;
 
 use armavita_meta_ads_mcp::{MetaAdsServer, MetaConfig, login};
 use rmcp::{ServiceExt, transport::stdio};
-use tracing_subscriber::fmt::writer::MakeWriterExt;
+use tracing_subscriber::{
+    filter::{LevelFilter, Targets},
+    prelude::*,
+};
+
+fn tracing_filter() -> Targets {
+    // rmcp logs remote server notifications at INFO, which may include raw
+    // provider text; keep rmcp at WARN while everything else stays at INFO.
+    Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target("rmcp", LevelFilter::WARN)
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(std::io::stderr.with_max_level(tracing::Level::INFO))
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(std::io::stderr),
+        )
+        .with(tracing_filter())
         .init();
 
     match run().await {
@@ -81,4 +96,29 @@ fn print_help() {
         "armavita-meta-ads-mcp {}\n\nUSAGE:\n    armavita-meta-ads-mcp [--transport=stdio]\n    armavita-meta-ads-mcp --login [--app-id ID]\n\nOPTIONS:\n    --transport stdio   Run the local MCP server (default)\n    --login             Complete Meta OAuth and cache the token locally\n    --app-id ID         Override META_APP_ID during login\n    -h, --help          Print help\n    -V, --version       Print version\n\nENVIRONMENT:\n    META_ADS_OFFICIAL_MCP=off   Disable the read-only bridge to Meta's official MCP\n    META_ADS_OFFICIAL_MCP_URL   Official MCP endpoint (https; http only for loopback)\n    META_ADS_TOOLSETS           Tool groups to expose; a list without official disables the bridge",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::tracing_filter;
+
+    #[test]
+    fn tracing_filter_silences_rmcp_info_while_keeping_warn_and_other_info() {
+        let filter = tracing_filter();
+        assert!(!filter.would_enable("rmcp", &Level::INFO));
+        assert!(!filter.would_enable("rmcp::service", &Level::INFO));
+        assert!(!filter.would_enable("rmcp::transport::streamable_http_client", &Level::DEBUG));
+        assert!(filter.would_enable("rmcp", &Level::WARN));
+        assert!(filter.would_enable("rmcp::service", &Level::WARN));
+        assert!(filter.would_enable("rmcp::service", &Level::ERROR));
+
+        assert!(filter.would_enable("armavita_meta_ads_mcp", &Level::INFO));
+        assert!(filter.would_enable("armavita_meta_ads_mcp::official_bridge", &Level::INFO));
+        assert!(filter.would_enable("armavita_meta_ads_mcp", &Level::WARN));
+        assert!(!filter.would_enable("armavita_meta_ads_mcp", &Level::DEBUG));
+        assert!(filter.would_enable("other_crate", &Level::INFO));
+        assert!(!filter.would_enable("other_crate", &Level::DEBUG));
+    }
 }
