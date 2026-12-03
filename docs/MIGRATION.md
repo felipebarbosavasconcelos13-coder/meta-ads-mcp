@@ -49,4 +49,5 @@ with the tool name and steps to reproduce.
 
 For customer-audience uploads using mobile/app identifiers (`MADID`/`APPUID`), check Meta's hashing
 requirements; its SDK and examples differ. Advanced features also depend on Meta permissions and
-asset eligibility. WhatsApp-specific workflows are not included.
+asset eligibility. Click-to-WhatsApp ads are supported; WhatsApp Business account administration
+is not included.

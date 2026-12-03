@@ -1947,12 +1947,10 @@ mod tests {
         for tool in tools {
             let schema = serde_json::to_string(&tool.input_schema).unwrap();
             assert!(!schema.contains("meta_access_token"));
-            assert!(
-                !serde_json::to_string(&tool)
-                    .unwrap()
-                    .to_ascii_lowercase()
-                    .contains("whatsapp")
-            );
+            // WhatsApp ad CTAs and destinations are typed inputs; no tool is a
+            // WhatsApp Business messaging tool.
+            assert!(!tool.name.to_ascii_lowercase().contains("whatsapp"));
+            assert!(!schema.contains("whats_app_business"));
             if tool.name.as_ref() != "read_ad_image" {
                 assert!(
                     tool.output_schema.is_some(),

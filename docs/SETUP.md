@@ -184,6 +184,32 @@ that folder. Uploads stay disabled if this setting is absent.
 Use Page media uploads when an Instant Experience needs a photo or video ID. Account image hashes
 are different assets. Page uploads remain unpublished.
 
+## Messaging, call, and display-link creatives
+
+`create_ad_creative` (image, video, and carousel kinds) supports conversation and call buttons:
+
+- **Click to WhatsApp:** `call_to_action.button=WHATSAPP_MESSAGE` with
+  `link_url=https://api.whatsapp.com/send`. The server sends `value.app_destination=WHATSAPP`.
+- **Click to Instagram Direct:** `INSTAGRAM_MESSAGE` (`app_destination=INSTAGRAM_DIRECT`), link
+  `https://www.instagram.com`.
+- **Click to Messenger:** `MESSAGE_PAGE` (`app_destination=MESSENGER`, or `INSTAGRAM_DIRECT`), link
+  `https://fb.com/messenger_doc/`. Other buttons may set `app_destination` explicitly.
+- **Call:** `CALL_NOW` with `phone_number` in E.164 form (`+5511999999999`); it is sent as a
+  `tel:` link while `link_url` stays the business page.
+- **No button:** `NO_BUTTON`.
+
+Pair the creative with an ad set whose `destination_type` matches: `WHATSAPP`, `MESSENGER`,
+`INSTAGRAM_DIRECT`, one of the `MESSAGING_*` multi-destination values, or `PHONE_CALL`; use a
+`page` promoted object. Messaging and call buttons are not available on flexible-image or catalog
+creatives. WhatsApp Business account administration fields stay out of scope.
+
+`display_link` sets the link shown in the ad (`link_data.caption` for image and carousel,
+`call_to_action.value.link_caption` for video). Use a host with an optional path, such as
+`example.com/offer`, that reflects the real destination.
+
+Video creatives need exactly one thumbnail: `thumbnail_url` (HTTPS) or `thumbnail_image_hash` (a
+hash from `list_ad_images`).
+
 ## Engagement and website audience sets
 
 `ensure_audience_set` brings an ad account to a declared set of rule-based audiences and is safe to

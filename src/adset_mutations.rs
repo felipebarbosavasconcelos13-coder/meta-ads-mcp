@@ -214,6 +214,7 @@ pub enum AdSetOptimizationGoal {
     OffsiteConversions,
     PageLikes,
     PostEngagement,
+    QualityCall,
     QualityLead,
     Reach,
     Thruplay,
@@ -245,11 +246,23 @@ pub enum AdSetDestinationType {
     InstagramProfile,
     InstagramProfileAndFacebookPage,
     Messenger,
+    /// Click-to-message ads that let Meta pick Instagram Direct or Messenger.
+    MessagingInstagramDirectMessenger,
+    /// Click-to-message ads across Instagram Direct, Messenger and WhatsApp.
+    MessagingInstagramDirectMessengerWhatsapp,
+    /// Click-to-message ads across Instagram Direct and WhatsApp.
+    MessagingInstagramDirectWhatsapp,
+    /// Click-to-message ads across Messenger and WhatsApp.
+    MessagingMessengerWhatsapp,
     OnAd,
     OnPage,
     OnPost,
+    /// Call ads (CALL_NOW creatives).
+    PhoneCall,
     ShopAutomatic,
     Website,
+    /// Click-to-WhatsApp ads; pair with a `page` promoted_object.
+    Whatsapp,
 }
 
 /// One ad-schedule delivery window, applied on each listed day.
@@ -2042,5 +2055,36 @@ mod tests {
         assert!(
             serde_json::from_value::<super::AdSetOptimizationGoal>(json!("PROFILE_VISIT")).is_ok()
         );
+    }
+
+    #[test]
+    fn accepts_messaging_and_call_destination_types() {
+        for destination in [
+            "WHATSAPP",
+            "MESSAGING_MESSENGER_WHATSAPP",
+            "MESSAGING_INSTAGRAM_DIRECT_MESSENGER",
+            "MESSAGING_INSTAGRAM_DIRECT_WHATSAPP",
+            "MESSAGING_INSTAGRAM_DIRECT_MESSENGER_WHATSAPP",
+            "PHONE_CALL",
+        ] {
+            let update: UpdateAdSetInput = serde_json::from_value(json!({
+                "ad_account_id": "123",
+                "ad_set_id": "789",
+                "destination_type": destination,
+                "promoted_object": {"kind": "page", "page_id": "456"}
+            }))
+            .unwrap();
+            let request = build_update_request(&update).unwrap();
+            assert!(
+                request
+                    .form
+                    .contains(&("destination_type".to_owned(), destination.to_owned()))
+            );
+            assert!(request.form.contains(&(
+                "promoted_object".to_owned(),
+                "{\"page_id\":\"456\"}".to_owned()
+            )));
+        }
+        assert!(serde_json::from_value::<AdSetDestinationType>(json!("TELEGRAM")).is_err());
     }
 }
