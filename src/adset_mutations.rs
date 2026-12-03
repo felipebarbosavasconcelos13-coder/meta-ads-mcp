@@ -364,6 +364,12 @@ pub enum AdSetPromotedObject {
     Page {
         #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
         page_id: String,
+        /// The Page's WhatsApp Business number for click-to-WhatsApp ads, in
+        /// international digits with an optional leading `+` (e.g. 5511999999999).
+        /// Needed when the Page has more than one WhatsApp number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(length(min = 8, max = 16), regex(pattern = r"^\+?[1-9][0-9]{7,14}$"))]
+        whatsapp_phone_number: Option<String>,
     },
     ProductSet {
         #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
@@ -1254,7 +1260,15 @@ fn encode_promoted_object(object: &AdSetPromotedObject) -> Result<String, Public
             validate_https_url(object_store_url)?;
         }
         AdSetPromotedObject::Pixel { pixel_id, .. } => validate_promoted_id(pixel_id)?,
-        AdSetPromotedObject::Page { page_id } => validate_promoted_id(page_id)?,
+        AdSetPromotedObject::Page {
+            page_id,
+            whatsapp_phone_number,
+        } => {
+            validate_promoted_id(page_id)?;
+            if let Some(number) = whatsapp_phone_number {
+                validate_whatsapp_phone_number(number)?;
+            }
+        }
         AdSetPromotedObject::ProductSet { product_set_id, .. } => {
             validate_promoted_id(product_set_id)?;
         }
@@ -1270,6 +1284,20 @@ fn encode_promoted_object(object: &AdSetPromotedObject) -> Result<String, Public
         .ok_or_else(|| PublicError::internal("promoted_object did not encode as an object"))?
         .remove("kind");
     encode_json_value(&value, MAX_NESTED_BYTES, "promoted_object")
+}
+
+fn validate_whatsapp_phone_number(value: &str) -> Result<(), PublicError> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    let valid = (8..=15).contains(&digits.len())
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && !digits.starts_with('0');
+    if !valid {
+        return Err(PublicError::invalid_input(
+            "whatsapp_phone_number must be an international number of 8 to 15 digits",
+            "Use the country code and number, such as 5511999999999, optionally with a leading +",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_promoted_id(value: &str) -> Result<(), PublicError> {
@@ -2086,5 +2114,51 @@ mod tests {
             )));
         }
         assert!(serde_json::from_value::<AdSetDestinationType>(json!("TELEGRAM")).is_err());
+    }
+
+    #[test]
+    fn page_promoted_object_carries_an_optional_whatsapp_number() {
+        for (number, expected) in [
+            (
+                "5511999999999",
+                "{\"page_id\":\"456\",\"whatsapp_phone_number\":\"5511999999999\"}",
+            ),
+            (
+                "+5511999999999",
+                "{\"page_id\":\"456\",\"whatsapp_phone_number\":\"+5511999999999\"}",
+            ),
+        ] {
+            let update: UpdateAdSetInput = serde_json::from_value(json!({
+                "ad_account_id": "123",
+                "ad_set_id": "789",
+                "destination_type": "WHATSAPP",
+                "promoted_object": {"kind": "page", "page_id": "456", "whatsapp_phone_number": number}
+            }))
+            .unwrap();
+            let request = build_update_request(&update).unwrap();
+            assert!(
+                request
+                    .form
+                    .contains(&("promoted_object".to_owned(), expected.to_owned())),
+                "{number}"
+            );
+        }
+        for number in [
+            "",
+            "+",
+            "1234567",
+            "05511999999999",
+            "+55 11 99999-9999",
+            "55119999999991234",
+            "abc12345678",
+        ] {
+            let update: UpdateAdSetInput = serde_json::from_value(json!({
+                "ad_account_id": "123",
+                "ad_set_id": "789",
+                "promoted_object": {"kind": "page", "page_id": "456", "whatsapp_phone_number": number}
+            }))
+            .unwrap();
+            assert!(build_update_request(&update).is_err(), "{number}");
+        }
     }
 }
