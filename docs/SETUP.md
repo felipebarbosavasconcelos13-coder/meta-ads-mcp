@@ -129,11 +129,18 @@ The server also exposes read-only tools from Meta's official Ads MCP
   forwards calls with the same `META_ACCESS_TOKEN`, which needs the `ads_mcp_management` scope.
   Headers and the token are never logged.
 - **Settings:** `META_ADS_OFFICIAL_MCP=off` turns the bridge off. `META_ADS_OFFICIAL_MCP_URL`
-  replaces the endpoint; it must be `https` (`http` only for loopback), or the server stops at
-  startup. The `official` group in `META_ADS_TOOLSETS` also controls it.
+  replaces the endpoint; it must be `https` without credentials (`http` only for `localhost`,
+  `127.0.0.1` or `[::1]`), or the server stops at startup. The `official` group in
+  `META_ADS_TOOLSETS` also controls it; the URL is only checked when the bridge is on.
 - **When Meta is unreachable:** the official tools disappear from the list and every local tool
-  keeps working; the server tries again after a minute. Calls return a structured error:
-  `OFFICIAL_MCP_UNAVAILABLE`, `OFFICIAL_MCP_TIMEOUT`, or `AUTH_REQUIRED` when no token is set.
+  keeps working. The server retries in the background and sends `notifications/tools/list_changed`
+  when the official tools come back.
+- **Errors:** calls return a structured error instead of Meta's text:
+  - `OFFICIAL_TOOL_ERROR`: the official tool reported an error; only numeric codes and the error
+    type are kept;
+  - `OFFICIAL_MCP_ERROR`: the official server rejected the call (JSON-RPC code included);
+  - `OFFICIAL_MCP_UNAVAILABLE`, `OFFICIAL_MCP_TIMEOUT`, `OFFICIAL_MCP_CANCELLED`;
+  - `AUTH_REQUIRED`: no token, or the token was rejected.
 - **Writes:** none. Official write tools are not bridged.
 
 ## Media uploads
