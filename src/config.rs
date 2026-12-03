@@ -92,8 +92,15 @@ impl MetaConfig {
             env::var(crate::toolsets::TOOLSETS_ENV).ok().as_deref(),
         )
         .map_err(ConfigError::Toolsets)?;
-        let official_mcp_url =
-            crate::official_bridge::official_url_from_env().map_err(ConfigError::OfficialMcpUrl)?;
+        let official_mcp_url = official_mcp_url_for_toolsets(
+            toolsets.as_ref(),
+            env::var(crate::official_bridge::OFFICIAL_MCP_ENV)
+                .ok()
+                .as_deref(),
+            env::var(crate::official_bridge::OFFICIAL_MCP_URL_ENV)
+                .ok()
+                .as_deref(),
+        )?;
 
         Ok(Self {
             api_base: format!("https://graph.facebook.com/{DEFAULT_GRAPH_API_VERSION}"),
@@ -175,6 +182,21 @@ fn appsecret_proof_secret(
     Ok(Some(AppSecret(secret)))
 }
 
+/// Resolve and validate `META_ADS_OFFICIAL_MCP_URL` only when the bridge will
+/// actually be enabled (i.e. `official` is included in `META_ADS_TOOLSETS`).
+fn official_mcp_url_for_toolsets(
+    toolsets: Option<&std::collections::BTreeSet<crate::toolsets::Toolset>>,
+    switch: Option<&str>,
+    url: Option<&str>,
+) -> Result<Option<String>, ConfigError> {
+    let official_enabled =
+        toolsets.is_none_or(|enabled| enabled.contains(&crate::toolsets::Toolset::Official));
+    if !official_enabled {
+        return Ok(None);
+    }
+    crate::official_bridge::official_url(switch, url).map_err(ConfigError::OfficialMcpUrl)
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("META_ACCESS_TOKEN appears malformed")]
@@ -193,6 +215,7 @@ pub enum ConfigError {
 mod tests {
     use super::{
         ConfigError, DEFAULT_GRAPH_API_VERSION, appsecret_proof_secret, normalize_media_root,
+        official_mcp_url_for_toolsets,
     };
 
     #[test]
@@ -243,6 +266,48 @@ mod tests {
         assert_eq!(
             normalize_media_root(Some(std::ffi::OsString::new())).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn skips_official_mcp_url_validation_when_toolsets_exclude_official() {
+        let without_official = crate::toolsets::parse_toolsets(Some("insights")).unwrap();
+        assert_eq!(
+            official_mcp_url_for_toolsets(
+                without_official.as_ref(),
+                None,
+                Some("http://unsafe.example.test/mcp")
+            )
+            .unwrap(),
+            None
+        );
+
+        let with_official = crate::toolsets::parse_toolsets(Some("insights,official")).unwrap();
+        assert!(matches!(
+            official_mcp_url_for_toolsets(
+                with_official.as_ref(),
+                None,
+                Some("http://unsafe.example.test/mcp")
+            ),
+            Err(ConfigError::OfficialMcpUrl(_))
+        ));
+        assert_eq!(
+            official_mcp_url_for_toolsets(
+                with_official.as_ref(),
+                Some("off"),
+                Some("http://unsafe.example.test/mcp")
+            )
+            .unwrap(),
+            None
+        );
+        assert!(matches!(
+            official_mcp_url_for_toolsets(None, None, Some("http://unsafe.example.test/mcp")),
+            Err(ConfigError::OfficialMcpUrl(_))
+        ));
+        assert_eq!(
+            official_mcp_url_for_toolsets(None, None, Some("https://mcp.facebook.com/ads"))
+                .unwrap(),
+            Some("https://mcp.facebook.com/ads".to_owned())
         );
     }
 }

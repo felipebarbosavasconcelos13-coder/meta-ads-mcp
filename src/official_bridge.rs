@@ -9,7 +9,6 @@
 //! failures without provider text.
 
 use std::{
-    env,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,16 +22,19 @@ use rmcp::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
         JsonObject, Tool,
     },
-    service::{Peer, RunningService, ServiceError},
+    service::{ClientInitializeError, Peer, RunningService, ServiceError},
     transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport,
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
+use serde_json::Value;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::AccessToken,
-    error::{PublicError, PublicErrorDetails, ToolResponse},
+    error::{MetaErrorDetails, PublicError, PublicErrorDetails, ToolResponse},
 };
 
 pub(crate) const OFFICIAL_MCP_ENV: &str = "META_ADS_OFFICIAL_MCP";
@@ -74,6 +76,7 @@ const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 /// Background reconnect attempts after an incomplete listing stop after ~30 minutes.
 const BACKGROUND_RETRY_WINDOW: Duration = Duration::from_secs(30 * 60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_IDENTIFIER_CHARS: usize = 64;
 
 pub(crate) fn is_read_allowlisted(name: &str) -> bool {
     READ_ALLOWLIST.contains(&name)
@@ -93,15 +96,12 @@ fn retry_is_safe(name: &str) -> bool {
     is_read_allowlisted(name)
 }
 
-/// Resolve the bridge URL from the environment. `None` disables the bridge.
-pub(crate) fn official_url_from_env() -> Result<Option<String>, String> {
-    official_url(
-        env::var(OFFICIAL_MCP_ENV).ok().as_deref(),
-        env::var(OFFICIAL_MCP_URL_ENV).ok().as_deref(),
-    )
-}
-
-fn official_url(switch: Option<&str>, url: Option<&str>) -> Result<Option<String>, String> {
+/// Resolve the bridge URL from the environment switch and override value.
+/// `None` disables the bridge.
+pub(crate) fn official_url(
+    switch: Option<&str>,
+    url: Option<&str>,
+) -> Result<Option<String>, String> {
     let disabled = switch.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -155,6 +155,7 @@ enum State {
     Broken,
     Failed {
         at: Instant,
+        auth_rejected: bool,
     },
 }
 
@@ -200,7 +201,13 @@ impl std::fmt::Debug for OfficialBridge {
 #[derive(Debug)]
 enum BridgeError {
     NoToken,
+    AuthRejected,
     Unavailable,
+}
+
+enum ConnectFailure {
+    AuthRejected,
+    Unavailable(&'static str),
 }
 
 /// What the cached state says without touching the network.
@@ -297,7 +304,7 @@ impl OfficialBridge {
         match self.connected(false).await {
             Ok((_, tools)) => tools,
             Err(BridgeError::NoToken) => Vec::new(),
-            Err(BridgeError::Unavailable) => {
+            Err(BridgeError::AuthRejected | BridgeError::Unavailable) => {
                 let start_loop = {
                     let mut state = lock(&self.inner.state);
                     if let State::Ready { client, tools } = &state.connection
@@ -321,9 +328,15 @@ impl OfficialBridge {
         }
     }
 
-    /// Forward one allowlisted call. Results come back as the official server
-    /// sent them; bridge failures become a structured tool error.
-    pub(crate) async fn call(&self, name: &str, arguments: Option<JsonObject>) -> CallToolResult {
+    /// Forward one allowlisted call. Successful results come back as the
+    /// official server sent them; tool-level errors (`isError=true`) and bridge
+    /// failures become structured errors without provider prose.
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        arguments: Option<JsonObject>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
         if !is_allowlisted(name) {
             return error_result(PublicError {
                 code: "TOOL_NOT_ALLOWED".to_owned(),
@@ -336,18 +349,39 @@ impl OfficialBridge {
         let attempts = if retry_is_safe(name) { 2 } else { 1 };
         for attempt in 0..attempts {
             // An explicit call may reconnect at once, without the listing cooldown.
-            let client = match self.connected(true).await {
-                Ok((client, _)) => client,
-                Err(BridgeError::NoToken) => return error_result(no_token_error()),
-                Err(BridgeError::Unavailable) => return error_result(unavailable_error()),
+            let client = tokio::select! {
+                biased;
+                () = ct.cancelled() => {
+                    tracing::info!(tool = name, "official MCP call cancelled");
+                    return error_result(cancelled_error());
+                }
+                connected = self.connected(true) => match connected {
+                    Ok((client, _)) => client,
+                    Err(BridgeError::NoToken) => return error_result(no_token_error()),
+                    Err(BridgeError::AuthRejected) => return error_result(auth_rejected_error()),
+                    Err(BridgeError::Unavailable) => return error_result(unavailable_error()),
+                },
             };
             let mut params = CallToolRequestParams::new(name.to_owned());
             if let Some(arguments) = arguments.clone() {
                 params = params.with_arguments(arguments);
             }
-            let outcome = tokio::time::timeout(CALL_TIMEOUT, client.peer().call_tool(params)).await;
+            let call_future = tokio::time::timeout(CALL_TIMEOUT, client.peer().call_tool(params));
+            let outcome = tokio::select! {
+                biased;
+                () = ct.cancelled() => {
+                    tracing::info!(tool = name, "official MCP call cancelled");
+                    return error_result(cancelled_error());
+                }
+                outcome = call_future => outcome,
+            };
             let error = match outcome {
-                Ok(Ok(result)) => return result,
+                Ok(Ok(result)) => {
+                    if result.is_error == Some(true) {
+                        return sanitize_tool_error(&result);
+                    }
+                    return result;
+                }
                 Ok(Err(error)) => error,
                 Err(_) => {
                     tracing::warn!(tool = name, "official MCP call timed out");
@@ -361,6 +395,10 @@ impl OfficialBridge {
                     });
                 }
             };
+            if ct.is_cancelled() || matches!(error, ServiceError::Cancelled { .. }) {
+                tracing::info!(tool = name, "official MCP call cancelled");
+                return error_result(cancelled_error());
+            }
             tracing::warn!(
                 tool = name,
                 attempt,
@@ -379,17 +417,9 @@ impl OfficialBridge {
                     details: PublicErrorDetails::default(),
                 });
             }
-            if error.auth_challenge().is_some() || error.is_authorization_required() {
+            if service_error_is_auth(&error) {
                 self.reset(&client);
-                return error_result(PublicError {
-                    code: "AUTH_REQUIRED".to_owned(),
-                    message: "The official Meta MCP server rejected the access token".to_owned(),
-                    retryable: false,
-                    action: Some(
-                        "Renew META_ACCESS_TOKEN; it needs the ads_mcp_management scope".to_owned(),
-                    ),
-                    details: PublicErrorDetails::default(),
-                });
+                return error_result(auth_rejected_error());
             }
             match error {
                 // The session broke: drop it and, for reads, try once more.
@@ -421,7 +451,7 @@ impl OfficialBridge {
         let state = lock(&self.inner.state);
         match &state.connection {
             State::Ready { client, .. } if session_alive(client) => Snapshot::Ready,
-            State::Failed { at } if at.elapsed() < self.inner.retry_cooldown => {
+            State::Failed { at, .. } if at.elapsed() < self.inner.retry_cooldown => {
                 Snapshot::CoolingDown
             }
             State::Idle => Snapshot::NeverTried,
@@ -448,13 +478,21 @@ impl OfficialBridge {
                 State::Ready { client, tools } if session_alive(client) => {
                     return Ok((Arc::clone(client), tools.clone()));
                 }
-                State::Failed { at } if *at >= requested_at => {
-                    return Err(BridgeError::Unavailable);
+                State::Failed { at, auth_rejected } if *at >= requested_at => {
+                    return Err(if *auth_rejected {
+                        BridgeError::AuthRejected
+                    } else {
+                        BridgeError::Unavailable
+                    });
                 }
-                State::Failed { at }
+                State::Failed { at, auth_rejected }
                     if !ignore_cooldown && at.elapsed() < self.inner.retry_cooldown =>
                 {
-                    return Err(BridgeError::Unavailable);
+                    return Err(if *auth_rejected {
+                        BridgeError::AuthRejected
+                    } else {
+                        BridgeError::Unavailable
+                    });
                 }
                 _ => {}
             }
@@ -483,17 +521,33 @@ impl OfficialBridge {
                     };
                     (Ok((client, tools)), peer)
                 }
-                Ok(Err(kind)) => {
+                Ok(Err(ConnectFailure::AuthRejected)) => {
+                    tracing::warn!(
+                        "official Meta MCP rejected the access token during handshake; its tools are hidden"
+                    );
+                    state.connection = State::Failed {
+                        at: Instant::now(),
+                        auth_rejected: true,
+                    };
+                    (Err(BridgeError::AuthRejected), None)
+                }
+                Ok(Err(ConnectFailure::Unavailable(kind))) => {
                     tracing::warn!(
                         reason = kind,
                         "official Meta MCP unavailable; its tools are hidden"
                     );
-                    state.connection = State::Failed { at: Instant::now() };
+                    state.connection = State::Failed {
+                        at: Instant::now(),
+                        auth_rejected: false,
+                    };
                     (Err(BridgeError::Unavailable), None)
                 }
                 Err(_) => {
                     tracing::warn!("official Meta MCP connection timed out; its tools are hidden");
-                    state.connection = State::Failed { at: Instant::now() };
+                    state.connection = State::Failed {
+                        at: Instant::now(),
+                        auth_rejected: false,
+                    };
                     (Err(BridgeError::Unavailable), None)
                 }
             }
@@ -542,7 +596,7 @@ impl OfficialBridge {
                     if ready || peer_closed || !state.listing_incomplete {
                         guard.release_locked(&state);
                         NextStep::Stop
-                    } else if let State::Failed { at } = &state.connection {
+                    } else if let State::Failed { at, .. } = &state.connection {
                         let retry_at = *at + bridge.inner.retry_cooldown;
                         let now = Instant::now();
                         if retry_at > now {
@@ -632,7 +686,7 @@ fn session_alive(client: &Client) -> bool {
     !client.is_closed() && !client.peer().is_transport_closed()
 }
 
-async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), &'static str> {
+async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), ConnectFailure> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
         .auth_header(token.expose().to_owned());
     config.max_json_response_size = MAX_RESPONSE_BYTES;
@@ -643,21 +697,143 @@ async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), 
         ClientCapabilities::default(),
         Implementation::new("armavita-meta-ads-mcp", env!("CARGO_PKG_VERSION")),
     );
-    let client = info
-        .serve(transport)
-        .await
-        .map_err(|_| "initialize failed")?;
-    let tools = client
-        .peer()
-        .list_all_tools()
-        .await
-        .map_err(|error| service_error_kind(&error))?;
+    let client = info.serve(transport).await.map_err(|error| {
+        if init_error_is_auth(&error) {
+            ConnectFailure::AuthRejected
+        } else {
+            ConnectFailure::Unavailable("initialize failed")
+        }
+    })?;
+    let tools = client.peer().list_all_tools().await.map_err(|error| {
+        if service_error_is_auth(&error) {
+            ConnectFailure::AuthRejected
+        } else {
+            ConnectFailure::Unavailable(service_error_kind(&error))
+        }
+    })?;
     let mut allowed = tools
         .into_iter()
         .filter(|tool| is_allowlisted(&tool.name))
         .collect::<Vec<_>>();
     allowed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((client, allowed))
+}
+
+fn init_error_is_auth(error: &ClientInitializeError) -> bool {
+    if error.auth_challenge().is_some() || error.is_authorization_required() {
+        return true;
+    }
+    match error {
+        ClientInitializeError::TransportError { error, .. } => {
+            transport_error_is_auth(error.error.as_ref())
+        }
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            init_error_is_auth(discover) || init_error_is_auth(fallback)
+        }
+        _ => false,
+    }
+}
+
+fn service_error_is_auth(error: &ServiceError) -> bool {
+    if error.auth_challenge().is_some() || error.is_authorization_required() {
+        return true;
+    }
+    match error {
+        ServiceError::TransportSend(error) => transport_error_is_auth(error.error.as_ref()),
+        _ => false,
+    }
+}
+
+fn transport_error_is_auth(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if let Some(http) = current.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+            return match http {
+                StreamableHttpError::AuthRequired(_)
+                | StreamableHttpError::InsufficientScope(_) => true,
+                // Unchallenged 401/403 becomes UnexpectedServerResponse("HTTP 401...").
+                StreamableHttpError::UnexpectedServerResponse(message) => {
+                    message.starts_with("HTTP 401") || message.starts_with("HTTP 403")
+                }
+                _ => false,
+            };
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// Replace an official tool's `isError=true` response with a public structured
+/// error without provider prose, keeping only safe machine-readable codes.
+fn sanitize_tool_error(result: &CallToolResult) -> CallToolResult {
+    let meta = result
+        .structured_content
+        .as_ref()
+        .and_then(extract_safe_meta_details)
+        .map(Box::new);
+    error_result(PublicError {
+        code: "OFFICIAL_TOOL_ERROR".to_owned(),
+        message: "The official Meta tool reported an error".to_owned(),
+        retryable: false,
+        action: Some(
+            "Check the arguments against the tool's input schema and verify account permissions"
+                .to_owned(),
+        ),
+        details: PublicErrorDetails {
+            retry_after_seconds: None,
+            meta,
+        },
+    })
+}
+
+fn extract_safe_meta_details(structured: &Value) -> Option<MetaErrorDetails> {
+    let object = structured
+        .get("error")
+        .and_then(Value::as_object)
+        .or_else(|| structured.as_object())?;
+    let code = object
+        .get("code")
+        .or_else(|| object.get("error_code"))
+        .and_then(Value::as_i64);
+    let error_subcode = object
+        .get("error_subcode")
+        .or_else(|| object.get("subcode"))
+        .and_then(Value::as_i64);
+    let error_type = object
+        .get("type")
+        .or_else(|| object.get("error_type"))
+        .or_else(|| {
+            if code.is_none() {
+                object.get("code")
+            } else {
+                None
+            }
+        })
+        .and_then(Value::as_str)
+        .and_then(bounded_error_identifier);
+    let is_transient = object.get("is_transient").and_then(Value::as_bool);
+    if code.is_none() && error_subcode.is_none() && error_type.is_none() && is_transient.is_none() {
+        return None;
+    }
+    Some(MetaErrorDetails {
+        code,
+        error_subcode,
+        error_type,
+        is_transient,
+        fbtrace_id: None,
+        hint: None,
+        rate_limit: None,
+    })
+}
+
+/// Accept only short machine identifiers (no spaces, punctuation, or URLs).
+fn bounded_error_identifier(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && value.len() <= MAX_ERROR_IDENTIFIER_CHARS
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    .then(|| value.to_owned())
 }
 
 /// A stable label for logs: never the error text, which may echo headers or
@@ -684,6 +860,26 @@ fn no_token_error() -> PublicError {
     }
 }
 
+fn auth_rejected_error() -> PublicError {
+    PublicError {
+        code: "AUTH_REQUIRED".to_owned(),
+        message: "The official Meta MCP server rejected the access token".to_owned(),
+        retryable: false,
+        action: Some("Renew META_ACCESS_TOKEN; it needs the ads_mcp_management scope".to_owned()),
+        details: PublicErrorDetails::default(),
+    }
+}
+
+fn cancelled_error() -> PublicError {
+    PublicError {
+        code: "OFFICIAL_MCP_CANCELLED".to_owned(),
+        message: "The official Meta MCP call was cancelled".to_owned(),
+        retryable: false,
+        action: None,
+        details: PublicErrorDetails::default(),
+    }
+}
+
 fn unavailable_error() -> PublicError {
     PublicError {
         code: "OFFICIAL_MCP_UNAVAILABLE".to_owned(),
@@ -706,7 +902,7 @@ pub(crate) mod tests {
         collections::VecDeque,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicU64, Ordering},
         },
         time::Duration,
     };
@@ -718,10 +914,11 @@ pub(crate) mod tests {
         net::{TcpListener, TcpStream},
         task::JoinHandle,
     };
+    use tokio_util::sync::CancellationToken;
 
     use super::{
-        BridgeError, DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST, Snapshot,
-        is_allowlisted, is_read_allowlisted, official_url, retry_is_safe,
+        BridgeError, ConnectFailure, DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST,
+        Snapshot, connect, is_allowlisted, is_read_allowlisted, official_url, retry_is_safe,
     };
     use crate::config::MetaConfig;
 
@@ -760,13 +957,34 @@ pub(crate) mod tests {
         Unauthorized,
         /// Close the connection without any response.
         Hangup,
+        /// Answer `tools/call` as `text/event-stream` (SSE).
+        Sse,
+        /// Sleep for this duration before answering `tools/call`.
+        Delay(Duration),
+        /// Answer `tools/call` with a tool-level error (`isError: true`).
+        ToolError {
+            text: &'static str,
+            structured_json: Option<&'static str>,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) enum InitAnswer {
+        #[default]
+        Ok,
+        ServiceUnavailable,
+        UnauthorizedChallenged,
+        ForbiddenChallenged,
+        UnauthorizedBare,
+        /// HTTP 200 with `application/json` and broken JSON carrying provider prose.
+        InvalidJson200,
     }
 
     #[derive(Clone, Default)]
     struct Shared {
         seen: Arc<Mutex<Vec<Seen>>>,
         plan: Arc<Mutex<VecDeque<CallAnswer>>>,
-        fail_init: Arc<AtomicBool>,
+        init_answer: Arc<Mutex<InitAnswer>>,
         init_delay_ms: Arc<AtomicU64>,
     }
 
@@ -806,7 +1024,15 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn set_fail_init(&self, fail: bool) {
-            self.shared.fail_init.store(fail, Ordering::Release);
+            self.set_init_answer(if fail {
+                InitAnswer::ServiceUnavailable
+            } else {
+                InitAnswer::Ok
+            });
+        }
+
+        pub(crate) fn set_init_answer(&self, answer: InitAnswer) {
+            *self.shared.init_answer.lock().unwrap() = answer;
         }
 
         pub(crate) fn set_init_delay(&self, delay: Duration) {
@@ -892,6 +1118,16 @@ pub(crate) mod tests {
         let _ = socket.shutdown().await;
     }
 
+    async fn write_sse_response(socket: &mut TcpStream, extra: &str, data: &str) {
+        let payload = format!("event: message\ndata: {data}\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
     async fn serve_one(mut socket: TcpStream, shared: Shared) {
         let Some((request_line, headers, body)) = read_request(&mut socket).await else {
             return;
@@ -933,8 +1169,43 @@ pub(crate) mod tests {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                if shared.fail_init.load(Ordering::Acquire) {
-                    return write_response(&mut socket, "503 Service Unavailable", "", "").await;
+                let init_answer = *shared.init_answer.lock().unwrap();
+                match init_answer {
+                    InitAnswer::Ok => {}
+                    InitAnswer::ServiceUnavailable => {
+                        return write_response(&mut socket, "503 Service Unavailable", "", "")
+                            .await;
+                    }
+                    InitAnswer::UnauthorizedChallenged => {
+                        return write_response(
+                            &mut socket,
+                            "401 Unauthorized",
+                            "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+                            "",
+                        )
+                        .await;
+                    }
+                    InitAnswer::ForbiddenChallenged => {
+                        return write_response(
+                            &mut socket,
+                            "403 Forbidden",
+                            "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"ads_mcp_management\"\r\n",
+                            "",
+                        )
+                        .await;
+                    }
+                    InitAnswer::UnauthorizedBare => {
+                        return write_response(&mut socket, "401 Unauthorized", "", "").await;
+                    }
+                    InitAnswer::InvalidJson200 => {
+                        return write_response(
+                            &mut socket,
+                            "200 OK",
+                            "",
+                            "{\"broken\": \"SECRET_PROVIDER_BODY_LEAK\"",
+                        )
+                        .await;
+                    }
                 }
                 json!({
                     "protocolVersion": "2025-06-18",
@@ -958,6 +1229,7 @@ pub(crate) mod tests {
             }
             Some("tools/call") => {
                 let answer = shared.plan.lock().unwrap().pop_front();
+                let params = body.get("params").cloned().unwrap_or(Value::Null);
                 match answer {
                     Some(CallAnswer::RpcError(code)) => {
                         let error = json!({
@@ -980,9 +1252,43 @@ pub(crate) mod tests {
                         let _ = socket.shutdown().await;
                         return;
                     }
+                    Some(CallAnswer::Sse) => {
+                        let result = json!({
+                            "content": [{ "type": "text", "text": "fake sse official answer" }],
+                            "structuredContent": {
+                                "transport": "sse",
+                                "echo_name": params.get("name"),
+                                "echo_arguments": params.get("arguments"),
+                            },
+                            "isError": false
+                        });
+                        let response =
+                            json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                        let session = format!("Mcp-Session-Id: {FAKE_SESSION}\r\n");
+                        return write_sse_response(&mut socket, &session, &response).await;
+                    }
+                    Some(CallAnswer::Delay(delay)) => {
+                        tokio::time::sleep(delay).await;
+                    }
+                    Some(CallAnswer::ToolError {
+                        text,
+                        structured_json,
+                    }) => {
+                        let mut result = json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": true
+                        });
+                        if let Some(raw) = structured_json {
+                            let parsed: Value = serde_json::from_str(raw).unwrap();
+                            result["structuredContent"] = parsed;
+                        }
+                        let response =
+                            json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                        let session = format!("Mcp-Session-Id: {FAKE_SESSION}\r\n");
+                        return write_response(&mut socket, "200 OK", &session, &response).await;
+                    }
                     None => {}
                 }
-                let params = body.get("params").cloned().unwrap_or(Value::Null);
                 json!({
                     "content": [{ "type": "text", "text": "fake official answer" }],
                     "structuredContent": {
@@ -1083,7 +1389,11 @@ pub(crate) mod tests {
             .unwrap();
 
         let result = bridge
-            .call("ads_get_opportunity_score", Some(arguments.clone()))
+            .call(
+                "ads_get_opportunity_score",
+                Some(arguments.clone()),
+                CancellationToken::new(),
+            )
             .await;
 
         assert_ne!(result.is_error, Some(true));
@@ -1118,7 +1428,13 @@ pub(crate) mod tests {
         );
 
         // A call without arguments is forwarded too, on the same session.
-        let empty = bridge.call("ads_get_errors", None::<JsonObject>).await;
+        let empty = bridge
+            .call(
+                "ads_get_errors",
+                None::<JsonObject>,
+                CancellationToken::new(),
+            )
+            .await;
         assert_ne!(empty.is_error, Some(true));
         assert_eq!(
             fake.rpc_methods()
@@ -1137,7 +1453,9 @@ pub(crate) mod tests {
         let bridge = OfficialBridge::new(url, token());
 
         assert!(bridge.tools().await.is_empty());
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
         assert_eq!(
             error_code(&result).as_deref(),
             Some("OFFICIAL_MCP_UNAVAILABLE")
@@ -1151,7 +1469,7 @@ pub(crate) mod tests {
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
         for name in FAKE_BLOCKED {
-            let result = bridge.call(name, None).await;
+            let result = bridge.call(name, None, CancellationToken::new()).await;
             assert_eq!(
                 error_code(&result).as_deref(),
                 Some("TOOL_NOT_ALLOWED"),
@@ -1167,7 +1485,9 @@ pub(crate) mod tests {
         let bridge = OfficialBridge::new(fake.url.clone(), None);
 
         assert!(bridge.tools().await.is_empty());
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
         assert_eq!(error_code(&result).as_deref(), Some("AUTH_REQUIRED"));
         assert!(fake.seen().is_empty(), "{:?}", fake.seen());
     }
@@ -1210,7 +1530,9 @@ pub(crate) mod tests {
         let fake = FakeOfficial::with_plan([CallAnswer::RpcError(-32602)]).await;
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
 
         assert_eq!(error_code(&result).as_deref(), Some("OFFICIAL_MCP_ERROR"));
         let message = result
@@ -1232,7 +1554,9 @@ pub(crate) mod tests {
         let fake = FakeOfficial::with_plan([CallAnswer::Unauthorized]).await;
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
 
         assert_eq!(error_code(&result).as_deref(), Some("AUTH_REQUIRED"));
         assert_eq!(fake.rpc_count("tools/call"), 1, "no retry on 401");
@@ -1245,7 +1569,9 @@ pub(crate) mod tests {
         let fake = FakeOfficial::with_plan([CallAnswer::Hangup]).await;
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
 
         assert_ne!(result.is_error, Some(true), "{result:?}");
         assert_eq!(
@@ -1264,7 +1590,9 @@ pub(crate) mod tests {
         let fake = FakeOfficial::with_plan([CallAnswer::Hangup; 4]).await;
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
-        let result = bridge.call("ads_get_opportunity_score", None).await;
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
 
         assert_eq!(
             error_code(&result).as_deref(),
@@ -1309,7 +1637,9 @@ pub(crate) mod tests {
             return; // The port was taken meanwhile; nothing to assert.
         };
         let fake = FakeOfficial::from_listener(listener);
-        let result = bridge.call("ads_get_errors", None).await;
+        let result = bridge
+            .call("ads_get_errors", None, CancellationToken::new())
+            .await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
         assert_eq!(fake.rpc_count("tools/call"), 1);
         assert!(matches!(bridge.snapshot(), Snapshot::Ready));
@@ -1319,14 +1649,18 @@ pub(crate) mod tests {
     async fn concurrent_calls_fail_fast_behind_a_fresh_connect_failure() {
         let fake = FakeOfficial::start().await;
         fake.set_fail_init(true);
-        fake.set_init_delay(Duration::from_millis(250));
+        fake.set_init_delay(Duration::from_millis(400));
         let bridge = OfficialBridge::new(fake.url.clone(), token());
 
         let started = tokio::time::Instant::now();
         let (first, second, third) = tokio::join!(
-            bridge.call("ads_get_opportunity_score", None),
-            bridge.call("ads_get_errors", None),
-            bridge.call("ads_insights_performance_trend", None),
+            bridge.call("ads_get_opportunity_score", None, CancellationToken::new()),
+            bridge.call("ads_get_errors", None, CancellationToken::new()),
+            bridge.call(
+                "ads_insights_performance_trend",
+                None,
+                CancellationToken::new(),
+            ),
         );
         let elapsed = started.elapsed();
 
@@ -1342,9 +1676,279 @@ pub(crate) mod tests {
             "concurrent callers queued behind a fresh failure must not start new handshakes"
         );
         assert!(
-            elapsed < Duration::from_millis(650),
+            elapsed < Duration::from_millis(1_000),
             "expected a single handshake round trip, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_abandons_in_flight_request_without_retry() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Delay(Duration::from_secs(5))]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+        assert_eq!(bridge.tools().await.len(), FAKE_ALLOWED.len());
+
+        let ct = CancellationToken::new();
+        let cancel_handle = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_handle.cancel();
+        });
+
+        let started = tokio::time::Instant::now();
+        let result = bridge.call("ads_get_opportunity_score", None, ct).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_CANCELLED")
+        );
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.pointer("/error/retryable"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancelled call must return promptly, took {elapsed:?}"
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1, "no retry after cancel");
+        assert!(matches!(bridge.snapshot(), Snapshot::Ready));
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_call_returns_cancelled_without_contacting_server() {
+        let fake = FakeOfficial::start().await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+        let ct = CancellationToken::new();
+        ct.cancel();
+
+        let result = bridge.call("ads_get_opportunity_score", None, ct).await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_CANCELLED")
+        );
+        assert!(fake.seen().is_empty(), "{:?}", fake.seen());
+    }
+
+    #[tokio::test]
+    async fn handshake_auth_rejection_reports_auth_required_without_retry() {
+        for answer in [
+            InitAnswer::UnauthorizedChallenged,
+            InitAnswer::ForbiddenChallenged,
+            InitAnswer::UnauthorizedBare,
+        ] {
+            let fake = FakeOfficial::start().await;
+            fake.set_init_answer(answer);
+            let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+            let result = bridge
+                .call("ads_get_opportunity_score", None, CancellationToken::new())
+                .await;
+
+            assert_eq!(
+                error_code(&result).as_deref(),
+                Some("AUTH_REQUIRED"),
+                "{answer:?}"
+            );
+            assert_eq!(
+                result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|body| body.pointer("/error/retryable"))
+                    .and_then(Value::as_bool),
+                Some(false),
+                "{answer:?}"
+            );
+            assert_eq!(fake.rpc_count("initialize"), 1, "{answer:?}");
+            assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
+        }
+
+        // Concurrent callers queued behind a 401 handshake also get AUTH_REQUIRED.
+        let fake = FakeOfficial::start().await;
+        fake.set_init_answer(InitAnswer::UnauthorizedChallenged);
+        fake.set_init_delay(Duration::from_millis(250));
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+        let (first, second) = tokio::join!(
+            bridge.call("ads_get_opportunity_score", None, CancellationToken::new()),
+            bridge.call("ads_get_errors", None, CancellationToken::new()),
+        );
+        assert_eq!(error_code(&first).as_deref(), Some("AUTH_REQUIRED"));
+        assert_eq!(error_code(&second).as_deref(), Some("AUTH_REQUIRED"));
+        assert_eq!(fake.rpc_count("initialize"), 1);
+    }
+
+    #[tokio::test]
+    async fn forwards_sse_tool_call_response_from_official_server() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Sse]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+        let arguments = json!({ "ad_account_id": "act_999" })
+            .as_object()
+            .cloned()
+            .unwrap();
+
+        let result = bridge
+            .call(
+                "ads_get_opportunity_score",
+                Some(arguments.clone()),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "transport": "sse",
+                "echo_name": "ads_get_opportunity_score",
+                "echo_arguments": arguments,
+            }))
+        );
+        let text = serde_json::to_value(&result.content).unwrap();
+        assert_eq!(text[0]["text"], json!("fake sse official answer"));
+    }
+
+    #[tokio::test]
+    async fn tool_error_result_strips_provider_prose_and_keeps_only_safe_codes() {
+        let fake = FakeOfficial::with_plan([CallAnswer::ToolError {
+            text: "secret provider prose https://internal.facebook.com/debug",
+            structured_json: Some(
+                r#"{
+                    "error": {
+                        "code": 100,
+                        "error_subcode": 33,
+                        "type": "OAuthException",
+                        "is_transient": false,
+                        "message": "secret provider prose in structured message",
+                        "error_user_msg": "secret user guidance",
+                        "fbtrace_id": "TRACE-LEAK-987654321"
+                    }
+                }"#,
+            ),
+        }])
+        .await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
+
+        assert_eq!(error_code(&result).as_deref(), Some("OFFICIAL_TOOL_ERROR"));
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured.pointer("/error/message").and_then(Value::as_str),
+            Some("The official Meta tool reported an error")
+        );
+        assert_eq!(
+            structured
+                .pointer("/error/retryable")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            structured
+                .pointer("/error/action")
+                .and_then(Value::as_str)
+                .is_some_and(|action| action.contains("arguments"))
+        );
+        assert_eq!(
+            structured
+                .pointer("/error/meta/code")
+                .and_then(Value::as_i64),
+            Some(100)
+        );
+        assert_eq!(
+            structured
+                .pointer("/error/meta/error_subcode")
+                .and_then(Value::as_i64),
+            Some(33)
+        );
+        assert_eq!(
+            structured
+                .pointer("/error/meta/type")
+                .and_then(Value::as_str),
+            Some("OAuthException")
+        );
+        assert_eq!(
+            structured
+                .pointer("/error/meta/is_transient")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(structured.pointer("/error/meta/fbtrace_id").is_none());
+
+        let wire = serde_json::to_string(&result).unwrap();
+        for forbidden in [
+            "secret provider prose",
+            "secret user guidance",
+            "internal.facebook.com",
+            "TRACE-LEAK",
+            FAKE_TOKEN,
+        ] {
+            assert!(!wire.contains(forbidden), "leaked `{forbidden}` in {wire}");
+        }
+        assert_eq!(fake.rpc_count("tools/call"), 1, "no retry on tool error");
+    }
+
+    #[tokio::test]
+    async fn tool_error_result_drops_unsafe_type_strings_and_unstructured_prose() {
+        let fake = FakeOfficial::with_plan([
+            CallAnswer::ToolError {
+                text: "secret provider prose",
+                structured_json: None,
+            },
+            CallAnswer::ToolError {
+                text: "secret provider prose",
+                structured_json: Some(
+                    r#"{
+                        "type": "https://evil.example/prose with spaces",
+                        "message": "secret provider prose"
+                    }"#,
+                ),
+            },
+        ])
+        .await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        for _ in 0..2 {
+            let result = bridge
+                .call("ads_get_errors", None, CancellationToken::new())
+                .await;
+            assert_eq!(error_code(&result).as_deref(), Some("OFFICIAL_TOOL_ERROR"));
+            let structured = result.structured_content.as_ref().unwrap();
+            assert!(structured.pointer("/error/meta").is_none(), "{structured}");
+            let wire = serde_json::to_string(&result).unwrap();
+            assert!(!wire.contains("secret provider prose"), "{wire}");
+            assert!(!wire.contains("evil.example"), "{wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_json_200_initialize_reports_only_stable_label_without_body_leak() {
+        let fake = FakeOfficial::start().await;
+        fake.set_init_answer(InitAnswer::InvalidJson200);
+        let access_token = token().unwrap();
+
+        let connect_outcome = connect(&fake.url, &access_token).await;
+        assert!(matches!(
+            connect_outcome,
+            Err(ConnectFailure::Unavailable("initialize failed"))
+        ));
+
+        let bridge = OfficialBridge::new(fake.url.clone(), Some(access_token));
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_UNAVAILABLE")
+        );
+        let wire = serde_json::to_string(&result).unwrap();
+        assert!(!wire.contains("SECRET_PROVIDER_BODY_LEAK"), "{wire}");
+        assert!(!wire.contains(FAKE_TOKEN), "{wire}");
     }
 
     #[test]

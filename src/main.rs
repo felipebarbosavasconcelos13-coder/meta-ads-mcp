@@ -8,11 +8,18 @@ use tracing_subscriber::{
 };
 
 fn tracing_filter() -> Targets {
-    // rmcp logs remote server notifications at INFO, which may include raw
-    // provider text; keep rmcp at WARN while everything else stays at INFO.
+    // rmcp logs remote notifications at INFO and client-side transport/parse
+    // errors at WARN/ERROR with raw remote headers or body previews (up to 256
+    // bytes). Silence the client-only modules completely while keeping local
+    // stdio server warnings/errors at WARN and everything else at INFO.
     Targets::new()
         .with_default(LevelFilter::INFO)
         .with_target("rmcp", LevelFilter::WARN)
+        .with_target("rmcp::service::client", LevelFilter::OFF)
+        .with_target("rmcp::transport::worker", LevelFilter::OFF)
+        .with_target("rmcp::transport::streamable_http_client", LevelFilter::OFF)
+        .with_target("rmcp::transport::common::reqwest", LevelFilter::OFF)
+        .with_target("rmcp::transport::common::client_side_sse", LevelFilter::OFF)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -100,19 +107,64 @@ fn print_help() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use tracing::Level;
+    use tracing_subscriber::prelude::*;
 
     use super::tracing_filter;
 
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut out) = self.0.lock() {
+                out.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     #[test]
-    fn tracing_filter_silences_rmcp_info_while_keeping_warn_and_other_info() {
+    fn tracing_filter_silences_rmcp_client_modules_and_info_while_keeping_server_warn() {
         let filter = tracing_filter();
         assert!(!filter.would_enable("rmcp", &Level::INFO));
         assert!(!filter.would_enable("rmcp::service", &Level::INFO));
-        assert!(!filter.would_enable("rmcp::transport::streamable_http_client", &Level::DEBUG));
         assert!(filter.would_enable("rmcp", &Level::WARN));
         assert!(filter.would_enable("rmcp::service", &Level::WARN));
+        assert!(filter.would_enable("rmcp::service::server", &Level::WARN));
         assert!(filter.would_enable("rmcp::service", &Level::ERROR));
+
+        for client_target in [
+            "rmcp::service::client",
+            "rmcp::transport::worker",
+            "rmcp::transport::streamable_http_client",
+            "rmcp::transport::common::reqwest",
+            "rmcp::transport::common::reqwest::streamable_http_client",
+            "rmcp::transport::common::client_side_sse",
+        ] {
+            assert!(
+                !filter.would_enable(client_target, &Level::ERROR),
+                "{client_target} must be OFF even at ERROR"
+            );
+            assert!(
+                !filter.would_enable(client_target, &Level::WARN),
+                "{client_target} must be OFF at WARN"
+            );
+        }
 
         assert!(filter.would_enable("armavita_meta_ads_mcp", &Level::INFO));
         assert!(filter.would_enable("armavita_meta_ads_mcp::official_bridge", &Level::INFO));
@@ -120,5 +172,46 @@ mod tests {
         assert!(!filter.would_enable("armavita_meta_ads_mcp", &Level::DEBUG));
         assert!(filter.would_enable("other_crate", &Level::INFO));
         assert!(!filter.would_enable("other_crate", &Level::DEBUG));
+    }
+
+    #[test]
+    fn tracing_pipeline_drops_rmcp_client_errors_and_keeps_stable_bridge_labels() {
+        let captured = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_writer(captured.clone()),
+            )
+            .with(tracing_filter());
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                target: "rmcp::transport::worker",
+                "worker quit with fatal: SECRET_PROVIDER_BODY"
+            );
+            tracing::warn!(
+                target: "rmcp::service::client",
+                "Received unexpected message SECRET_PROVIDER_BODY"
+            );
+            tracing::error!(
+                target: "rmcp::transport::common::reqwest::streamable_http_client",
+                "unexpected content type: SECRET_PROVIDER_BODY"
+            );
+            tracing::warn!(
+                target: "armavita_meta_ads_mcp::official_bridge",
+                reason = "initialize failed",
+                "official Meta MCP unavailable; its tools are hidden"
+            );
+        });
+
+        let output = captured
+            .0
+            .lock()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        assert!(!output.contains("SECRET_PROVIDER_BODY"), "{output}");
+        assert!(output.contains("initialize failed"), "{output}");
     }
 }
