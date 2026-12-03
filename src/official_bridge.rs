@@ -3,25 +3,25 @@
 //! Bridge to Meta's official Ads MCP server (`https://mcp.facebook.com/ads`).
 //!
 //! Only tools on [`READ_ALLOWLIST`] are exposed: read-only tools that have no
-//! native equivalent in this server. The bridge connects lazily on first use,
-//! keeps one session, caches the filtered remote catalog and forwards calls.
-//! Headers and the access token are never logged, and transport errors are
-//! reported without provider text.
+//! native equivalent in this server. The bridge connects on first use, keeps
+//! one session, caches the filtered remote catalog and forwards calls. It
+//! never logs headers or the token, keeps no HTTP error bodies, and reports
+//! failures without provider text.
 
 use std::{env, sync::Arc, time::Duration};
 
 use rmcp::{
-    RoleClient, ServiceExt,
+    RoleClient, RoleServer, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
         JsonObject, Tool,
     },
-    service::{RunningService, ServiceError},
+    service::{Peer, RunningService, ServiceError},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::time::Instant;
 
 use crate::{
     config::AccessToken,
@@ -62,11 +62,16 @@ pub(crate) const READ_ALLOWLIST: [&str; 24] = [
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
-/// After a failed connection, wait this long before trying again.
+/// After a failed connection, listings wait this long before trying again.
 const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn is_allowlisted(name: &str) -> bool {
+    READ_ALLOWLIST.contains(&name)
+}
+
+/// Only read-only tools may be sent twice after a transport failure.
+fn retry_is_safe(name: &str) -> bool {
     READ_ALLOWLIST.contains(&name)
 }
 
@@ -91,16 +96,31 @@ fn official_url(switch: Option<&str>, url: Option<&str>) -> Result<Option<String
     let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
         return Ok(Some(DEFAULT_OFFICIAL_MCP_URL.to_owned()));
     };
-    let secure = url.starts_with("https://");
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| url.starts_with(prefix));
-    if !(secure || loopback) || url.chars().any(char::is_whitespace) {
+    if !url_is_safe(url) {
         return Err(format!(
-            "{OFFICIAL_MCP_URL_ENV} must be an https URL (http only for loopback)"
+            "{OFFICIAL_MCP_URL_ENV} must be an https URL without credentials (http only for localhost, 127.0.0.1 or [::1])"
         ));
     }
     Ok(Some(url.to_owned()))
+}
+
+/// The token travels in clear over http, so http is allowed only for an exact
+/// loopback host, and no URL may carry credentials.
+fn url_is_safe(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    }
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -124,7 +144,10 @@ pub(crate) struct OfficialBridge {
 struct Inner {
     url: String,
     token: Option<AccessToken>,
-    state: Mutex<State>,
+    /// Held only briefly; never across network I/O.
+    state: std::sync::Mutex<State>,
+    /// Serializes connection attempts so only one handshake runs at a time.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for OfficialBridge {
@@ -142,23 +165,54 @@ enum BridgeError {
     Unavailable,
 }
 
+/// What the cached state says without touching the network.
+enum Snapshot {
+    Ready(Arc<Client>, Vec<Tool>),
+    NeverTried,
+    CoolingDown,
+    RetryDue,
+}
+
 impl OfficialBridge {
     pub(crate) fn new(url: String, token: Option<AccessToken>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 url,
                 token,
-                state: Mutex::new(State::Idle),
+                state: std::sync::Mutex::new(State::Idle),
+                connecting: tokio::sync::Mutex::new(()),
             }),
         }
     }
 
-    /// The allowlisted remote tools, connecting on first use. Empty when the
+    /// The allowlisted remote tools, connecting if needed. Empty when the
     /// official server cannot be reached; the local server keeps working.
     pub(crate) async fn tools(&self) -> Vec<Tool> {
-        match self.connected().await {
+        match self.connected(false).await {
             Ok((_, tools)) => tools,
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// Tools for a `tools/list` answer. Only the very first listing waits for
+    /// the handshake; after a failure the listing returns at once and a
+    /// background reconnect tells the client when the tools come back.
+    pub(crate) async fn tools_for_listing(&self, peer: Peer<RoleServer>) -> Vec<Tool> {
+        match self.snapshot() {
+            Snapshot::Ready(_, tools) => tools,
+            Snapshot::NeverTried => self.tools().await,
+            Snapshot::CoolingDown => Vec::new(),
+            Snapshot::RetryDue => {
+                let bridge = self.clone();
+                tokio::spawn(async move {
+                    if bridge.connected(false).await.is_ok()
+                        && peer.notify_tool_list_changed().await.is_err()
+                    {
+                        tracing::warn!("could not announce the official MCP tools to the client");
+                    }
+                });
+                Vec::new()
+            }
         }
     }
 
@@ -174,9 +228,10 @@ impl OfficialBridge {
                 details: PublicErrorDetails::default(),
             });
         }
-        // Phase 1 tools are read-only, so one retry on a fresh session is safe.
-        for attempt in 0..2 {
-            let client = match self.connected().await {
+        let attempts = if retry_is_safe(name) { 2 } else { 1 };
+        for attempt in 0..attempts {
+            // An explicit call may reconnect at once, without the listing cooldown.
+            let client = match self.connected(true).await {
                 Ok((client, _)) => client,
                 Err(BridgeError::NoToken) => return error_result(no_token_error()),
                 Err(BridgeError::Unavailable) => return error_result(unavailable_error()),
@@ -185,35 +240,13 @@ impl OfficialBridge {
             if let Some(arguments) = arguments.clone() {
                 params = params.with_arguments(arguments);
             }
-            match tokio::time::timeout(CALL_TIMEOUT, client.peer().call_tool(params)).await {
+            let outcome = tokio::time::timeout(CALL_TIMEOUT, client.peer().call_tool(params)).await;
+            let error = match outcome {
                 Ok(Ok(result)) => return result,
-                Ok(Err(ServiceError::McpError(error))) => {
-                    tracing::warn!(
-                        tool = name,
-                        code = error.code.0,
-                        "official MCP rejected a call"
-                    );
-                    return error_result(PublicError {
-                        code: "OFFICIAL_MCP_ERROR".to_owned(),
-                        message: "The official Meta MCP server rejected the call".to_owned(),
-                        retryable: false,
-                        action: Some(
-                            "Check the arguments against the tool's input schema".to_owned(),
-                        ),
-                        details: PublicErrorDetails::default(),
-                    });
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        tool = name,
-                        attempt,
-                        kind = service_error_kind(&error),
-                        "official MCP call failed"
-                    );
-                    self.reset(&client).await;
-                }
+                Ok(Err(error)) => error,
                 Err(_) => {
                     tracing::warn!(tool = name, "official MCP call timed out");
+                    self.reset(&client);
                     return error_result(PublicError {
                         code: "OFFICIAL_MCP_TIMEOUT".to_owned(),
                         message: "The official Meta MCP server did not answer in time".to_owned(),
@@ -222,28 +255,92 @@ impl OfficialBridge {
                         details: PublicErrorDetails::default(),
                     });
                 }
+            };
+            tracing::warn!(
+                tool = name,
+                attempt,
+                kind = service_error_kind(&error),
+                "official MCP call failed"
+            );
+            if let ServiceError::McpError(error) = &error {
+                return error_result(PublicError {
+                    code: "OFFICIAL_MCP_ERROR".to_owned(),
+                    message: format!(
+                        "The official Meta MCP server rejected the call (JSON-RPC code {})",
+                        error.code.0
+                    ),
+                    retryable: false,
+                    action: Some("Check the arguments against the tool's input schema".to_owned()),
+                    details: PublicErrorDetails::default(),
+                });
+            }
+            if error.auth_challenge().is_some() || error.is_authorization_required() {
+                self.reset(&client);
+                return error_result(PublicError {
+                    code: "AUTH_REQUIRED".to_owned(),
+                    message: "The official Meta MCP server rejected the access token".to_owned(),
+                    retryable: false,
+                    action: Some(
+                        "Renew META_ACCESS_TOKEN; it needs the ads_mcp_management scope".to_owned(),
+                    ),
+                    details: PublicErrorDetails::default(),
+                });
+            }
+            match error {
+                // The session broke: drop it and, for reads, try once more.
+                ServiceError::TransportSend(_) | ServiceError::TransportClosed => {
+                    self.reset(&client);
+                }
+                ServiceError::UnexpectedResponse => {
+                    return error_result(PublicError {
+                        code: "OFFICIAL_MCP_UNSUPPORTED_RESPONSE".to_owned(),
+                        message: "The official Meta MCP server answered in a form this bridge does not support".to_owned(),
+                        retryable: false,
+                        action: None,
+                        details: PublicErrorDetails::default(),
+                    });
+                }
+                _ => return error_result(unavailable_error()),
             }
         }
         error_result(unavailable_error())
     }
 
-    async fn connected(&self) -> Result<(Arc<Client>, Vec<Tool>), BridgeError> {
-        let mut state = self.inner.state.lock().await;
+    fn snapshot(&self) -> Snapshot {
+        let state = lock(&self.inner.state);
         match &*state {
-            State::Ready { client, tools } if !client.is_closed() => {
-                return Ok((Arc::clone(client), tools.clone()));
+            State::Ready { client, tools } if session_alive(client) => {
+                Snapshot::Ready(Arc::clone(client), tools.clone())
             }
-            State::Failed { at } if at.elapsed() < RETRY_COOLDOWN => {
-                return Err(BridgeError::Unavailable);
-            }
-            _ => {}
+            State::Failed { at } if at.elapsed() < RETRY_COOLDOWN => Snapshot::CoolingDown,
+            State::Idle => Snapshot::NeverTried,
+            _ => Snapshot::RetryDue,
         }
+    }
+
+    async fn connected(
+        &self,
+        ignore_cooldown: bool,
+    ) -> Result<(Arc<Client>, Vec<Tool>), BridgeError> {
         let Some(token) = &self.inner.token else {
             return Err(BridgeError::NoToken);
         };
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.inner.url, token)).await {
+        let _gate = self.inner.connecting.lock().await;
+        // Another task may have connected or failed while this one waited.
+        match self.snapshot() {
+            Snapshot::Ready(client, tools) => return Ok((client, tools)),
+            Snapshot::CoolingDown if !ignore_cooldown => return Err(BridgeError::Unavailable),
+            _ => {}
+        }
+        let outcome = tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.inner.url, token)).await;
+        let mut state = lock(&self.inner.state);
+        match outcome {
             Ok(Ok((client, tools))) => {
-                tracing::info!(tools = tools.len(), "official Meta MCP bridge connected");
+                if tools.is_empty() {
+                    tracing::warn!("official Meta MCP lists none of the allowlisted tools");
+                } else {
+                    tracing::info!(tools = tools.len(), "official Meta MCP bridge connected");
+                }
                 let client = Arc::new(client);
                 *state = State::Ready {
                     client: Arc::clone(&client),
@@ -268,18 +365,31 @@ impl OfficialBridge {
     }
 
     /// Drop a broken session so the next use reconnects.
-    async fn reset(&self, broken: &Arc<Client>) {
-        let mut state = self.inner.state.lock().await;
+    fn reset(&self, broken: &Arc<Client>) {
+        let mut state = lock(&self.inner.state);
         if matches!(&*state, State::Ready { client, .. } if Arc::ptr_eq(client, broken)) {
             *state = State::Idle;
         }
     }
 }
 
+fn lock(state: &std::sync::Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    // A panic while holding this lock cannot leave the state half-written.
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn session_alive(client: &Client) -> bool {
+    !client.is_closed() && !client.peer().is_transport_closed()
+}
+
 async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), &'static str> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
         .auth_header(token.expose().to_owned());
     config.max_json_response_size = MAX_RESPONSE_BYTES;
+    // Keep no provider error text: it would end up in transport error logs.
+    config.max_error_response_size = 0;
     let transport = StreamableHttpClientTransport::from_config(config);
     let info = ClientConfig::new(
         ClientCapabilities::default(),
@@ -344,7 +454,11 @@ fn error_result(error: PublicError) -> CallToolResult {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use rmcp::model::{CallToolResult, JsonObject};
     use serde_json::{Value, json};
@@ -355,7 +469,8 @@ pub(crate) mod tests {
     };
 
     use super::{
-        DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST, is_allowlisted, official_url,
+        BridgeError, DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST, Snapshot,
+        is_allowlisted, official_url,
     };
     use crate::config::MetaConfig;
 
@@ -384,33 +499,68 @@ pub(crate) mod tests {
         pub(crate) body: Value,
     }
 
+    /// How the fake server answers the next `tools/call`; once the plan is
+    /// used up it echoes the call back.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum CallAnswer {
+        /// A JSON-RPC error with this code.
+        RpcError(i64),
+        /// HTTP 401 with a Bearer challenge.
+        Unauthorized,
+        /// Close the connection without any response.
+        Hangup,
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared {
+        seen: Arc<Mutex<Vec<Seen>>>,
+        plan: Arc<Mutex<VecDeque<CallAnswer>>>,
+    }
+
     /// Minimal Streamable HTTP MCP server on loopback: JSON responses only,
     /// GET (SSE) answered with 405, one request per connection.
     pub(crate) struct FakeOfficial {
         pub(crate) url: String,
-        seen: Arc<Mutex<Vec<Seen>>>,
+        shared: Shared,
         task: JoinHandle<()>,
     }
 
     impl FakeOfficial {
         pub(crate) async fn start() -> Self {
+            Self::with_plan([]).await
+        }
+
+        pub(crate) async fn with_plan(plan: impl IntoIterator<Item = CallAnswer>) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let fake = Self::from_listener(listener);
+            fake.shared.plan.lock().unwrap().extend(plan);
+            fake
+        }
+
+        fn from_listener(listener: TcpListener) -> Self {
             let url = format!("http://{}/ads", listener.local_addr().unwrap());
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let log = Arc::clone(&seen);
+            let shared = Shared::default();
+            let state = shared.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((socket, _)) = listener.accept().await else {
                         return;
                     };
-                    tokio::spawn(serve_one(socket, Arc::clone(&log)));
+                    tokio::spawn(serve_one(socket, state.clone()));
                 }
             });
-            Self { url, seen, task }
+            Self { url, shared, task }
+        }
+
+        pub(crate) fn rpc_count(&self, method: &str) -> usize {
+            self.rpc_methods()
+                .iter()
+                .filter(|seen| *seen == method)
+                .count()
         }
 
         pub(crate) fn seen(&self) -> Vec<Seen> {
-            self.seen.lock().unwrap().clone()
+            self.shared.seen.lock().unwrap().clone()
         }
 
         pub(crate) fn rpc_methods(&self) -> Vec<String> {
@@ -478,7 +628,7 @@ pub(crate) mod tests {
         let _ = socket.shutdown().await;
     }
 
-    async fn serve_one(mut socket: TcpStream, log: Arc<Mutex<Vec<Seen>>>) {
+    async fn serve_one(mut socket: TcpStream, shared: Shared) {
         let Some((request_line, headers, body)) = read_request(&mut socket).await else {
             return;
         };
@@ -498,7 +648,7 @@ pub(crate) mod tests {
             .get("method")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        log.lock().unwrap().push(Seen {
+        shared.seen.lock().unwrap().push(Seen {
             http_method: http_method.clone(),
             rpc_method: rpc_method.clone(),
             authorization: header("authorization"),
@@ -534,6 +684,31 @@ pub(crate) mod tests {
                 json!({ "tools": tools })
             }
             Some("tools/call") => {
+                let answer = shared.plan.lock().unwrap().pop_front();
+                match answer {
+                    Some(CallAnswer::RpcError(code)) => {
+                        let error = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": code, "message": "fake rejection" }
+                        });
+                        return write_response(&mut socket, "200 OK", "", &error.to_string()).await;
+                    }
+                    Some(CallAnswer::Unauthorized) => {
+                        return write_response(
+                            &mut socket,
+                            "401 Unauthorized",
+                            "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+                            "",
+                        )
+                        .await;
+                    }
+                    Some(CallAnswer::Hangup) => {
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                    None => {}
+                }
                 let params = body.get("params").cloned().unwrap_or(Value::Null);
                 json!({
                     "content": [{ "type": "text", "text": "fake official answer" }],
@@ -740,6 +915,131 @@ pub(crate) mod tests {
             Ok(Some("http://127.0.0.1:9/mcp".to_owned()))
         );
         assert!(official_url(None, Some("http://example.test/mcp")).is_err());
+        for unsafe_url in [
+            "http://localhost.attacker.test/mcp",
+            "http://localhost@attacker.test/mcp",
+            "http://127.0.0.1@attacker.test/mcp",
+            "https://user:pass@example.test/mcp",
+            "ftp://example.test/mcp",
+            "not a url",
+        ] {
+            assert!(
+                official_url(None, Some(unsafe_url)).is_err(),
+                "{unsafe_url}"
+            );
+        }
+        assert!(official_url(None, Some("http://[::1]:8080/ads")).is_ok());
+        assert!(official_url(None, Some("http://localhost:8080/ads")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn json_rpc_rejection_is_reported_once_without_retry() {
+        let fake = FakeOfficial::with_plan([CallAnswer::RpcError(-32602)]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge.call("ads_get_opportunity_score", None).await;
+
+        assert_eq!(error_code(&result).as_deref(), Some("OFFICIAL_MCP_ERROR"));
+        let message = result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(message.contains("-32602"), "{message}");
+        assert!(!message.contains("fake rejection"), "provider text leaked");
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+        assert_eq!(fake.rpc_count("initialize"), 1);
+        // The session survives a JSON-RPC rejection.
+        assert!(matches!(bridge.snapshot(), Snapshot::Ready(..)));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_call_requires_auth_and_drops_the_session() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Unauthorized]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge.call("ads_get_opportunity_score", None).await;
+
+        assert_eq!(error_code(&result).as_deref(), Some("AUTH_REQUIRED"));
+        assert_eq!(fake.rpc_count("tools/call"), 1, "no retry on 401");
+        assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
+        assert!(matches!(bridge.snapshot(), Snapshot::NeverTried));
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_on_a_read_reconnects_and_retries_once() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Hangup]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge.call("ads_get_opportunity_score", None).await;
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.get("echo_name")),
+            Some(&json!("ads_get_opportunity_score"))
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 2);
+        assert_eq!(fake.rpc_count("initialize"), 2, "a fresh session");
+    }
+
+    #[tokio::test]
+    async fn repeated_transport_failures_stop_after_two_attempts() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Hangup; 4]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge.call("ads_get_opportunity_score", None).await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_UNAVAILABLE")
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 2);
+    }
+
+    #[tokio::test]
+    async fn listing_cooldown_answers_at_once_without_touching_the_network() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/ads", probe.local_addr().unwrap());
+        drop(probe);
+        let bridge = OfficialBridge::new(url, token());
+        assert!(matches!(bridge.snapshot(), Snapshot::NeverTried));
+
+        assert!(bridge.tools().await.is_empty());
+        assert!(matches!(bridge.snapshot(), Snapshot::CoolingDown));
+
+        let started = tokio::time::Instant::now();
+        let again = tokio::time::timeout(Duration::from_secs(1), bridge.connected(false))
+            .await
+            .expect("cooldown must answer without a network round trip");
+        assert!(matches!(again, Err(BridgeError::Unavailable)));
+        assert!(bridge.tools().await.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(bridge.snapshot(), Snapshot::CoolingDown));
+    }
+
+    #[tokio::test]
+    async fn explicit_call_ignores_the_listing_cooldown() {
+        // The first attempt fails while the port is closed...
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let bridge = OfficialBridge::new(format!("http://{address}/ads"), token());
+        assert!(bridge.tools().await.is_empty());
+        assert!(matches!(bridge.snapshot(), Snapshot::CoolingDown));
+
+        // ...then a server appears on the same port and a call reconnects.
+        let Ok(listener) = TcpListener::bind(address).await else {
+            return; // The port was taken meanwhile; nothing to assert.
+        };
+        let fake = FakeOfficial::from_listener(listener);
+        let result = bridge.call("ads_get_errors", None).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+        assert!(matches!(bridge.snapshot(), Snapshot::Ready(..)));
     }
 
     #[test]

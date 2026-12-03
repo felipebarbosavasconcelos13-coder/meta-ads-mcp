@@ -183,9 +183,29 @@ impl MetaAdsServer {
         self.tool_router.list_all()
     }
 
-    /// Local tools plus the allowlisted official ones. The second value is
-    /// false when the bridge is enabled but returned nothing, so the list must
-    /// not be cached.
+    /// Local tools plus the allowlisted official ones. A listing after a failed
+    /// connection returns at once and the client is notified when the tools
+    /// come back. The second value is false when the bridge returned nothing,
+    /// so the list must not be cached.
+    async fn listed_tools(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> (Vec<Tool>, bool) {
+        let mut tools = self.tool_router.list_all();
+        let Some(official) = &self.official else {
+            return (tools, true);
+        };
+        let remote = official.tools_for_listing(peer).await;
+        let complete = !remote.is_empty();
+        tools.extend(
+            remote
+                .into_iter()
+                .filter(|tool| !self.tool_router.has_route(&tool.name)),
+        );
+        (tools, complete)
+    }
+
+    /// Local tools plus the allowlisted official ones, waiting for the bridge.
+    /// The second value is false when the bridge is enabled but returned
+    /// nothing, so the list must not be cached.
+    #[cfg(test)]
     async fn all_tools(&self) -> (Vec<Tool>, bool) {
         let mut tools = self.tool_router.list_all();
         let Some(official) = &self.official else {
@@ -1651,12 +1671,17 @@ impl MetaAdsServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MetaAdsServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "armavita-meta-ads-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(SERVER_INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "armavita-meta-ads-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(SERVER_INSTRUCTIONS)
     }
 
     /// Same as the generated handler, but with a real cache hint: the catalog
@@ -1667,7 +1692,7 @@ impl ServerHandler for MetaAdsServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        let (tools, complete) = self.all_tools().await;
+        let (tools, complete) = self.listed_tools(context.peer.clone()).await;
         let protocol = context.protocol_version().filter(|_| complete);
         Ok(tools_list_result(tools, protocol))
     }
@@ -2086,6 +2111,112 @@ mod tests {
         let (tools, complete) = server.all_tools().await;
         assert!(!complete);
         assert_eq!(tools.len(), 131);
+    }
+
+    #[test]
+    fn get_info_announces_tool_list_changes() {
+        let info = server().get_info();
+        let tools = info.capabilities.tools.unwrap();
+        assert_eq!(tools.list_changed, Some(true));
+    }
+
+    async fn connect_client(
+        server: MetaAdsServer,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        use rmcp::ServiceExt;
+
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        ().serve(client_io).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_listing_after_a_bridge_failure_answers_at_once_with_local_tools() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/ads", probe.local_addr().unwrap());
+        drop(probe);
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp(&url),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+
+        // The first listing waits for the (failing) handshake.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        // During the cooldown the listing must not touch the network.
+        let started = std::time::Instant::now();
+        let tools = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.peer().list_all_tools(),
+        )
+        .await
+        .expect("listing during the cooldown must answer at once")
+        .unwrap();
+        assert_eq!(tools.len(), 131);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_call_tool_forwards_only_allowlisted_official_tools() {
+        use crate::official_bridge::tests::{FAKE_ALLOWED, FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+
+        let tools = client.peer().list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+
+        let result = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_get_errors").with_arguments(
+                    serde_json::json!({ "ad_account_id": "act_1" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({
+                "echo_name": "ads_get_errors",
+                "echo_arguments": { "ad_account_id": "act_1" },
+            }))
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+
+        // A tool the official server lists but the allowlist blocks is unknown here.
+        let blocked = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(FAKE_BLOCKED[0]))
+            .await;
+        assert!(
+            blocked.is_err() || blocked.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            fake.rpc_count("tools/call"),
+            1,
+            "blocked tools never reach Meta"
+        );
+        client.cancel().await.unwrap();
     }
 
     #[test]
