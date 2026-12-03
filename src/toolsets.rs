@@ -123,7 +123,8 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "estimate_audience_size"
         | "query_targeting"
         | "inspect_access_token"
-        | "batch_read" => Core,
+        | "batch_read"
+        | "boost_instagram_post" => Core,
         "list_insights"
         | "create_insights_job"
         | "read_insights_job"

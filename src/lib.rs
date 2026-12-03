@@ -36,6 +36,7 @@ mod engagement_audiences;
 mod error;
 mod graph;
 mod graph_tools;
+mod ig_boost;
 mod insights;
 mod insights_export;
 mod lead_forms;

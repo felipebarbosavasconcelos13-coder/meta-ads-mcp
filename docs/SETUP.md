@@ -96,7 +96,7 @@ to a comma-separated list of groups:
 
 | Group | Tools |
 | --- | --- |
-| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans |
+| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, one-step Instagram post boosting, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans |
 | `insights` | Insights, async report jobs, reports, custom derived metrics |
 | `audiences` | Custom, lookalike, engagement and website audiences |
 | `catalogs` | Catalogs, products, feeds, item batches, marketplace signals |
@@ -180,6 +180,22 @@ the Purchase event 730 days.
 `audit_audiences` reports each audience's size and Meta status: too small to deliver (delivery
 status 300), still populating (operation status 441, usable meanwhile), too small to seed a
 lookalike (under 100 people), and groups that share the same rule.
+
+## Boosting an Instagram post
+
+`boost_instagram_post` promotes an existing organic Instagram post in one call by creating a
+campaign, an ad set, an ad creative (`source_instagram_media_id` + `instagram_user_id`, with
+optional `object_id` from `page_id` and optional `call_to_action`), and an ad.
+
+- **Objectives:** `OUTCOME_ENGAGEMENT` (`POST_ENGAGEMENT` / `ON_POST`), `OUTCOME_TRAFFIC`
+  (`LINK_CLICKS` / `WEBSITE` when `call_to_action` is provided, or `VISIT_INSTAGRAM_PROFILE` /
+  `INSTAGRAM_PROFILE` when omitted with `instagram_only=true`), and `OUTCOME_AWARENESS` (`REACH`).
+- **Safe default:** every created delivery object defaults to `PAUSED`. Passing `status=ACTIVE`
+  requires `apply_acknowledgement=APPLY_LIVE_META_ADS_CHANGES`.
+- **Partial failures:** the four-step write is not atomic and never rolls back automatically. If a
+  step fails mid-flow, the response includes the IDs already created, the failed step, the
+  remaining `not_attempted` steps, and a sanitized error. Reconcile in Meta Ads Manager before
+  retrying.
 
 ## Live smoke test
 
