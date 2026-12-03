@@ -96,7 +96,7 @@ to a comma-separated list of groups:
 
 | Group | Tools |
 | --- | --- |
-| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans, opportunity score, delivery issues |
+| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, one-step Instagram post boosting, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans, opportunity score, delivery issues |
 | `insights` | Insights, async report jobs, reports, custom derived metrics, performance trend |
 | `audiences` | Custom, lookalike, engagement and website audiences |
 | `catalogs` | Catalogs, products, feeds, item batches, marketplace signals |
@@ -340,6 +340,22 @@ is never retried: the result lists the IDs already created, `failed_index` (zero
 error, and is flagged as an error. Check Ads Manager before repeating, since a repeat creates more
 copies. Each copy is two Graph requests (identity check and copy) against the account's rate
 limits, and a synchronous deep copy is limited by Meta to 3 child ads.
+
+## Boosting an Instagram post
+
+`boost_instagram_post` promotes an existing organic Instagram post in one call by creating a
+campaign, an ad set, an ad creative (`source_instagram_media_id` + `instagram_user_id`, with
+optional `object_id` from `page_id` and optional `call_to_action`), and an ad.
+
+- **Objectives:** `OUTCOME_ENGAGEMENT` (`POST_ENGAGEMENT` / `ON_POST`), `OUTCOME_TRAFFIC`
+  (`LINK_CLICKS` / `WEBSITE` when `call_to_action` is provided, or `VISIT_INSTAGRAM_PROFILE` /
+  `INSTAGRAM_PROFILE` when omitted with `instagram_only=true`), and `OUTCOME_AWARENESS` (`REACH`).
+- **Safe default:** every created delivery object defaults to `PAUSED`. Passing `status=ACTIVE`
+  requires `apply_acknowledgement=APPLY_LIVE_META_ADS_CHANGES`.
+- **Partial failures:** the four-step write is not atomic and never rolls back automatically. If a
+  step fails mid-flow, the response includes the IDs already created, the failed step, the
+  remaining `not_attempted` steps, and a sanitized error. Reconcile in Meta Ads Manager before
+  retrying.
 
 ## Live smoke test
 

@@ -1,6 +1,6 @@
 # Instalação do armavita-meta-ads-mcp
 
-Este é um servidor MCP que liga um assistente de IA (Claude, Cursor, Codex e outros) às suas contas de anúncios da Meta: Facebook, Instagram e Threads. Ele usa a Marketing API v27 e traz 135 ferramentas para campanhas, conjuntos, anúncios, criativos, relatórios, públicos, formulários de lead, catálogos e CAPI.
+Este é um servidor MCP que liga um assistente de IA (Claude, Cursor, Codex e outros) às suas contas de anúncios da Meta: Facebook, Instagram e Threads. Ele usa a Marketing API v27 e traz 136 ferramentas para campanhas, conjuntos, anúncios, criativos, relatórios, públicos, formulários de lead, catálogos e CAPI.
 
 É uma variante do [projeto original](https://github.com/EfrainTorres/armavita-meta-ads-mcp). O código desta versão está [neste fork](https://github.com/felipebarbosavasconcelos13-coder/armavita-meta-ads-mcp), na tag da Release que você baixou. A licença é AGPL-3.0-only (arquivo `LICENSE`).
 

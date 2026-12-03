@@ -77,7 +77,7 @@ pub struct AudienceEstimateTargeting {
 /// Where to deliver. Set at least one of `countries`, `regions`, `cities`, `zips`, or
 /// `custom_locations`; region, city, and zip keys come from `search_geo_locations`.
 /// Meta rejects overlapping locations (such as a country plus one of its regions).
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EstimateGeoLocations {
     /// Up to 250 two-letter uppercase country codes.

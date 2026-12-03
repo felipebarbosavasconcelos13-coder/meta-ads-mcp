@@ -154,7 +154,8 @@ impl MetaAdsServer {
             + Self::insights_export_router()
             + Self::batch_read_router()
             + Self::diagnostics_router()
-            + Self::bulk_duplicate_router();
+            + Self::bulk_duplicate_router()
+            + Self::ig_boost_router();
         if let Some(enabled) = &config.toolsets {
             for tool in tool_router.list_all() {
                 if crate::toolsets::toolset_of(&tool.name)
@@ -1817,6 +1818,7 @@ mod tests {
                 "batch_catalog_items",
                 "batch_products",
                 "batch_read",
+                "boost_instagram_post",
                 "build_mutation_plan",
                 "change_ad_labels",
                 "clone_ad",
@@ -1966,7 +1968,8 @@ mod tests {
             }
             let annotations = tool.annotations.unwrap();
             match tool.name.as_ref() {
-                "clone_ad"
+                "boost_instagram_post"
+                | "clone_ad"
                 | "clone_ad_set"
                 | "clone_campaign"
                 | "create_ad"
@@ -2123,17 +2126,17 @@ mod tests {
         .unwrap();
         assert!(server.official.is_some());
         let local = server.tool_definitions();
-        assert_eq!(local.len(), 135);
+        assert_eq!(local.len(), 136);
 
         let (tools, complete) = server.all_tools().await;
         assert!(complete);
-        assert_eq!(tools.len(), 135 + FAKE_ALLOWED.len());
+        assert_eq!(tools.len(), 136 + FAKE_ALLOWED.len());
         let names = tools
             .iter()
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(
-            names[..135],
+            names[..136],
             local
                 .iter()
                 .map(|tool| tool.name.as_ref())
@@ -2163,7 +2166,7 @@ mod tests {
 
         let (tools, complete) = server.all_tools().await;
         assert!(!complete);
-        assert_eq!(tools.len(), 135);
+        assert_eq!(tools.len(), 136);
     }
 
     #[test]
@@ -2263,7 +2266,7 @@ mod tests {
         let (client, mut changed) = connect_notified_client(server).await;
 
         // First listing fails while the official server is down, returning local tools only.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
 
         // Bring the official server back up; the background task must recover and notify.
         fake.set_fail_init(false);
@@ -2274,7 +2277,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2305,7 +2308,7 @@ mod tests {
 
         let (client, mut changed) = connect_notified_client(server).await;
 
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
 
         // Server recovers during the 60s listing cooldown; an explicit call connects at once.
         fake.set_fail_init(false);
@@ -2336,7 +2339,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         // The sleeping background loop must wake up and exit promptly once Ready.
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
@@ -2359,7 +2362,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         // 401 drops the session via reset() -> State::Broken.
@@ -2377,7 +2380,7 @@ mod tests {
         let started = std::time::Instant::now();
         let tools = client.peer().list_all_tools().await.unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(tools.len(), 135);
+        assert_eq!(tools.len(), 136);
         assert!(
             elapsed < Duration::from_millis(700),
             "listing after reset() must not block on handshake; took {elapsed:?}"
@@ -2390,7 +2393,7 @@ mod tests {
             .expect("notification channel stayed open");
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         client.cancel().await.unwrap();
     }
@@ -2423,9 +2426,9 @@ mod tests {
         let (client, mut changed) = connect_notified_client(server).await;
 
         // First listing fails and schedules one background task; repeated listings do not duplicate it.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
         assert!(bridge.is_reconnecting());
 
         // Poll until the background loop exits after its retry window.
@@ -2551,7 +2554,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         let handle = client
@@ -2656,7 +2659,7 @@ mod tests {
         peer: &rmcp::Peer<rmcp::RoleClient>,
         fake: &crate::official_bridge::tests::FakeOfficial,
     ) {
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 135);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 136);
         fake.set_fail_init(false);
         let result = peer
             .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
@@ -2735,7 +2738,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         subscription.cancel().await.unwrap();
@@ -2763,7 +2766,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2840,7 +2843,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            135 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2925,7 +2928,7 @@ mod tests {
         let client = connect_client(server).await;
 
         // The first listing waits for the (failing) handshake.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 135);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
         // During the cooldown the listing must not touch the network.
         let started = std::time::Instant::now();
         let tools = tokio::time::timeout(
@@ -2935,7 +2938,7 @@ mod tests {
         .await
         .expect("listing during the cooldown must answer at once")
         .unwrap();
-        assert_eq!(tools.len(), 135);
+        assert_eq!(tools.len(), 136);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         client.cancel().await.unwrap();
     }
@@ -2953,7 +2956,7 @@ mod tests {
         let client = connect_client(server).await;
 
         let tools = client.peer().list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 135 + FAKE_ALLOWED.len());
+        assert_eq!(tools.len(), 136 + FAKE_ALLOWED.len());
 
         let result = client
             .peer()
@@ -3023,7 +3026,7 @@ mod tests {
             let tools = client.peer().list_all_tools().await.unwrap();
             let expected_remote =
                 FAKE_ALLOWED.len() + if writes { WRITE_ALLOWLIST.len() } else { 0 };
-            assert_eq!(tools.len(), 135 + expected_remote, "writes={writes}");
+            assert_eq!(tools.len(), 136 + expected_remote, "writes={writes}");
             for name in WRITE_ALLOWLIST {
                 let listed = tools.iter().find(|tool| tool.name == name);
                 assert_eq!(listed.is_some(), writes, "{name}");
@@ -3107,7 +3110,7 @@ mod tests {
         ))
         .unwrap()
         .tool_definitions();
-        assert_eq!(tools.len(), 135);
+        assert_eq!(tools.len(), 136);
 
         for tool in &tools {
             let schema = serde_json::to_value(&tool.input_schema).unwrap();
@@ -3126,6 +3129,11 @@ mod tests {
         }
 
         for (tool_name, pointer, expected) in [
+            (
+                "boost_instagram_post",
+                "/properties/countries/maxItems",
+                250,
+            ),
             (
                 "create_ad_set",
                 "/$defs/EstimateGeoLocations/properties/countries/maxItems",
