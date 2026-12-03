@@ -206,6 +206,34 @@ the Purchase event 730 days.
 status 300), still populating (operation status 441, usable meanwhile), too small to seed a
 lookalike (under 100 people), and groups that share the same rule.
 
+## Local targeting and ad scheduling
+
+`create_ad_set`, `update_ad_set` and `estimate_audience_size` accept these `geo_locations`, and
+need at least one of them. Look up the keys with `search_geo_locations`.
+
+- `countries`: up to 250 two-letter codes.
+- `regions`: up to 200 `{key}`.
+- `cities`: up to 250 `{key, radius, distance_unit}`. The radius is optional and goes with the
+  unit: 10-50 `mile` or 17-80 `kilometer`.
+- `zips`: up to 1,000 `{key}` such as `US:94304`.
+- `custom_locations`: up to 200 `{latitude, longitude, radius, distance_unit}`, with a radius of
+  0.63-50 miles or 1-80 km.
+
+Meta rejects overlapping locations, such as a country together with one of its regions. A radius
+on several locations can also fail (error subcode 1815946); one ad set per location avoids it.
+
+`adset_schedule` sets ad scheduling (dayparting). Each window is
+`{start_minute, end_minute, days, timezone_type}`:
+
+- minutes fall on hour boundaries from 0 to 1440, with the end after the start;
+- `days` runs from 0 (Sunday) to 6 (Saturday);
+- `timezone_type` is `USER` (Meta's default) or `ADVERTISER`;
+- windows must not overlap on the same day.
+
+It needs a lifetime budget with `end_time`: the server refuses a daily budget and sends
+`pacing_type=["day_parting"]`. On `update_ad_set`, an empty list turns scheduling off, which sends
+`pacing_type=["standard"]` and `adset_schedule=[]`.
+
 ## Live smoke test
 
 After a build or a Graph version change, run the read-only smoke test against your own account:
