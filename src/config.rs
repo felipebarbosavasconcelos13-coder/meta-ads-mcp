@@ -54,8 +54,10 @@ pub struct MetaConfig {
     pub(crate) appsecret_proof: Option<AppSecret>,
     /// Tool groups to expose; `None` exposes every tool.
     pub(crate) toolsets: Option<std::collections::BTreeSet<crate::toolsets::Toolset>>,
-    /// Official Meta MCP endpoint for the read-only bridge; `None` disables it.
+    /// Official Meta MCP endpoint for the bridge; `None` disables it.
     pub(crate) official_mcp_url: Option<String>,
+    /// `META_ADS_OFFICIAL_WRITES=on`: the bridge also exposes official writes.
+    pub(crate) official_writes: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +103,12 @@ impl MetaConfig {
                 .ok()
                 .as_deref(),
         )?;
+        let official_writes = crate::official_bridge::official_writes(
+            env::var(crate::official_bridge::OFFICIAL_WRITES_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(ConfigError::OfficialWrites)?;
 
         Ok(Self {
             api_base: format!("https://graph.facebook.com/{DEFAULT_GRAPH_API_VERSION}"),
@@ -110,6 +118,7 @@ impl MetaConfig {
             appsecret_proof,
             toolsets,
             official_mcp_url,
+            official_writes,
         })
     }
 
@@ -123,12 +132,19 @@ impl MetaConfig {
             appsecret_proof: None,
             toolsets: None,
             official_mcp_url: None,
+            official_writes: false,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_official_mcp(mut self, url: &str) -> Self {
         self.official_mcp_url = Some(url.to_owned());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_official_writes(mut self) -> Self {
+        self.official_writes = true;
         self
     }
 
@@ -209,6 +225,8 @@ pub enum ConfigError {
     Toolsets(String),
     #[error("{0}")]
     OfficialMcpUrl(String),
+    #[error("{0}")]
+    OfficialWrites(String),
 }
 
 #[cfg(test)]

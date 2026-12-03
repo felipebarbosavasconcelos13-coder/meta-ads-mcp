@@ -128,7 +128,8 @@ pub struct MetaAdsServer {
     pub(crate) graph: GraphClient,
     pub(crate) media_root: Option<std::path::PathBuf>,
     plans: MutationPlanStore,
-    /// Read-only proxy to Meta's official MCP server, when enabled.
+    /// Proxy to Meta's official MCP server, when enabled: reads, plus the
+    /// phase 2 writes with `META_ADS_OFFICIAL_WRITES=on`.
     official: Option<OfficialBridge>,
 }
 
@@ -168,7 +169,10 @@ impl MetaAdsServer {
         let official = config
             .official_mcp_url
             .filter(|_| official_enabled)
-            .map(|url| OfficialBridge::new(url, config.access_token.clone()));
+            .map(|url| {
+                OfficialBridge::new(url, config.access_token.clone())
+                    .with_writes(config.official_writes)
+            });
         Ok(Self {
             tool_router,
             graph,
@@ -1732,8 +1736,9 @@ impl ServerHandler for MetaAdsServer {
         Ok(())
     }
 
-    /// Local tools first; an unknown name on the official allowlist goes to
-    /// the bridge, everything else gets the router's "tool not found".
+    /// Local tools first; an unknown name on the official read or write
+    /// allowlist goes to the bridge, which refuses writes while they are
+    /// disabled; everything else gets the router's "tool not found".
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -2982,6 +2987,93 @@ mod tests {
             "blocked tools never reach Meta"
         );
         client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_official_writes_follow_the_switch_and_never_forward_stays_hidden() {
+        use crate::official_bridge::{
+            NEVER_FORWARD, WRITE_ALLOWLIST,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let arguments = serde_json::json!({
+            "pixel_id": "123",
+            "apply_acknowledgement": "APPLY_LIVE_META_ADS_CHANGES",
+            "removal_acknowledgement": "CONFIRM_META_ADS_REMOVALS",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+        for writes in [false, true] {
+            let fake = FakeOfficial::start().await;
+            let mut config =
+                MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                    .with_official_mcp(&fake.url);
+            if writes {
+                config = config.with_official_writes();
+            }
+            let client = connect_client(MetaAdsServer::new(config).unwrap()).await;
+
+            let tools = client.peer().list_all_tools().await.unwrap();
+            let expected_remote =
+                FAKE_ALLOWED.len() + if writes { WRITE_ALLOWLIST.len() } else { 0 };
+            assert_eq!(tools.len(), 131 + expected_remote, "writes={writes}");
+            for name in WRITE_ALLOWLIST {
+                let listed = tools.iter().find(|tool| tool.name == name);
+                assert_eq!(listed.is_some(), writes, "{name}");
+                if let Some(tool) = listed {
+                    let annotations = tool.annotations.as_ref().unwrap();
+                    assert_eq!(annotations.read_only_hint, Some(false), "{name}");
+                    assert_eq!(annotations.idempotent_hint, Some(false), "{name}");
+                }
+            }
+            for name in NEVER_FORWARD {
+                assert!(!tools.iter().any(|tool| tool.name == name), "{name}");
+                let refused = client
+                    .peer()
+                    .call_tool(
+                        rmcp::model::CallToolRequestParams::new(name)
+                            .with_arguments(arguments.clone()),
+                    )
+                    .await;
+                assert!(
+                    refused.is_err() || refused.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+                    "{name}: {refused:?}"
+                );
+            }
+
+            let result = client
+                .peer()
+                .call_tool(
+                    rmcp::model::CallToolRequestParams::new("ads_pixel_event_delete")
+                        .with_arguments(arguments.clone()),
+                )
+                .await
+                .unwrap();
+            if writes {
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+                assert_eq!(
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|body| body.get("echo_arguments")),
+                    Some(&serde_json::json!({ "pixel_id": "123" }))
+                );
+                assert_eq!(fake.rpc_count("tools/call"), 1);
+            } else {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|body| body.pointer("/error/code")),
+                    Some(&serde_json::json!("OFFICIAL_WRITES_DISABLED"))
+                );
+                assert_eq!(fake.rpc_count("tools/call"), 0);
+            }
+            client.cancel().await.unwrap();
+        }
     }
 
     #[test]

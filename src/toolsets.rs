@@ -20,7 +20,8 @@ pub(crate) enum Toolset {
     Business,
     Automation,
     Planning,
-    /// Read-only tools proxied from Meta's official MCP server.
+    /// Tools proxied from Meta's official MCP server (writes only with
+    /// `META_ADS_OFFICIAL_WRITES=on`).
     Official,
 }
 
@@ -261,9 +262,14 @@ mod tests {
 
     #[test]
     fn every_official_tool_belongs_to_the_official_toolset() {
-        for name in crate::official_bridge::READ_ALLOWLIST {
+        for name in crate::official_bridge::READ_ALLOWLIST
+            .into_iter()
+            .chain(crate::official_bridge::WRITE_ALLOWLIST)
+        {
             assert_eq!(toolset_of(name), Some(Toolset::Official), "{name}");
         }
-        assert_eq!(toolset_of("ads_pixel_event_delete"), None);
+        for name in crate::official_bridge::NEVER_FORWARD {
+            assert_eq!(toolset_of(name), None, "{name}");
+        }
     }
 }
