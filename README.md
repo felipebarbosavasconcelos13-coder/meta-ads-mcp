@@ -31,6 +31,12 @@ Please [report any issues](https://github.com/EfrainTorres/armavita-meta-ads-mcp
 
 Meta permissions and account eligibility still apply. [Setup and limitations](docs/SETUP.md).
 
+It also bridges **24 read-only tools** from Meta's official Ads MCP (`https://mcp.facebook.com/ads`)
+that have no native equivalent: opportunity score, benchmarks, anomalies, advertiser context,
+help articles, catalog and pixel diagnostics, and lift-test reads. They use the same
+`META_ACCESS_TOKEN` (it needs the `ads_mcp_management` scope); set `META_ADS_OFFICIAL_MCP=off` to
+turn the bridge off. [Official MCP bridge](docs/SETUP.md#official-meta-mcp-bridge).
+
 ## Why we rebuilt it in Rust
 
 We rebuilt our [Python server](https://github.com/EfrainTorres/armavita-meta-ads-mcp/tree/python-legacy) for faster

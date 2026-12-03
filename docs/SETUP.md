@@ -105,10 +105,44 @@ to a comma-separated list of groups:
 | `business` | Business assets, partnership permissions, Threads and Page-backed Instagram accounts |
 | `automation` | Ad rules, studies, value rules |
 | `planning` | Reach and frequency predictions, Ad Library search |
+| `official` | Read-only tools bridged from Meta's official MCP (see below) |
 
 For example, `META_ADS_TOOLSETS=insights,audiences`. Unset, empty or `all` keeps every tool, and
 an unknown name stops the server at startup. Tools outside the selection are neither listed nor
-callable.
+callable. A list without `official` turns the official MCP bridge off.
+
+## Official Meta MCP bridge
+
+The server also exposes read-only tools from Meta's official Ads MCP
+(`https://mcp.facebook.com/ads`) that have no native equivalent here. Only these 24 are bridged:
+
+| Area | Tools |
+| --- | --- |
+| Diagnostics | `ads_get_opportunity_score`, `ads_get_errors`, `ads_get_async_result` |
+| Insights | `ads_insights_anomaly_signal`, `ads_insights_performance_trend`, `ads_insights_industry_benchmark`, `ads_insights_performance_vs_peers`, `ads_insights_auction_ranking_benchmarks`, `ads_insights_advertiser_context` |
+| Reference | `ads_get_field_context`, `ads_get_help_article` |
+| Catalogs | `ads_catalog_list_guidance`, `ads_catalog_list_dpa_eligible_catalogs`, `ads_catalog_get_dynamic_ads_health`, `ads_catalog_event_source_get_health`, `ads_catalog_event_source_get_recommendations`, `ads_catalog_event_source_get_catalogs`, `ads_catalog_list_partner_integrations`, `ads_catalog_list_video_templates`, `ads_catalog_list_video_template_assets` |
+| Experiments | `ads_experiment_check_eligibility`, `ads_experiment_lift_get_test` |
+| Pixel | `ads_pixel_event_read`, `ads_pixel_parameter_read` |
+
+- **Connection:** lazy. The server connects on the first tool listing, keeps one session, and
+  forwards calls with the same `META_ACCESS_TOKEN`, which needs the `ads_mcp_management` scope.
+  Headers and the token are never logged.
+- **Settings:** `META_ADS_OFFICIAL_MCP=off` turns the bridge off. `META_ADS_OFFICIAL_MCP_URL`
+  replaces the endpoint; it must be `https` without credentials (`http` only for `localhost`,
+  `127.0.0.1` or `[::1]`), or the server stops at startup. The `official` group in
+  `META_ADS_TOOLSETS` also controls it; the URL is only checked when the bridge is on.
+- **When Meta is unreachable:** the official tools disappear from the list and every local tool
+  keeps working. The server retries in the background and sends `notifications/tools/list_changed`
+  when the official tools come back: scoped to a `subscriptions/listen` stream for
+  2026-07-28 clients, and as a plain notification for older protocols.
+- **Errors:** calls return a structured error instead of Meta's text:
+  - `OFFICIAL_TOOL_ERROR`: the official tool reported an error; only numeric codes and the error
+    type are kept;
+  - `OFFICIAL_MCP_ERROR`: the official server rejected the call (JSON-RPC code included);
+  - `OFFICIAL_MCP_UNAVAILABLE`, `OFFICIAL_MCP_TIMEOUT`, `OFFICIAL_MCP_CANCELLED`;
+  - `AUTH_REQUIRED`: no token, or the token was rejected.
+- **Writes:** none. Official write tools are not bridged.
 
 ## Media uploads
 

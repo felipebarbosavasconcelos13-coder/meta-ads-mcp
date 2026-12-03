@@ -106,6 +106,7 @@ use crate::{
         MutationPlanStore, MutationPlanView, apply_mutation_plan, build_mutation_plan,
         discard_mutation_plan, get_mutation_plan,
     },
+    official_bridge::{OfficialBridge, is_allowlisted as is_official_tool},
     pages::{ListPagesInput, PageList, list_pages},
     previews::{AdPreviewList, ListAdPreviewsInput, list_ad_previews},
     reports::{CreateReportInput, PerformanceReport, create_report},
@@ -127,6 +128,8 @@ pub struct MetaAdsServer {
     pub(crate) graph: GraphClient,
     pub(crate) media_root: Option<std::path::PathBuf>,
     plans: MutationPlanStore,
+    /// Read-only proxy to Meta's official MCP server, when enabled.
+    official: Option<OfficialBridge>,
 }
 
 impl MetaAdsServer {
@@ -158,16 +161,68 @@ impl MetaAdsServer {
                 }
             }
         }
+        let official_enabled = config
+            .toolsets
+            .as_ref()
+            .is_none_or(|enabled| enabled.contains(&crate::toolsets::Toolset::Official));
+        let official = config
+            .official_mcp_url
+            .filter(|_| official_enabled)
+            .map(|url| OfficialBridge::new(url, config.access_token.clone()));
         Ok(Self {
             tool_router,
             graph,
             media_root: config.media_root,
             plans: MutationPlanStore::new(),
+            official,
         })
     }
 
+    /// The local tool catalog (without the official bridge's tools).
     pub fn tool_definitions(&self) -> Vec<Tool> {
         self.tool_router.list_all()
+    }
+
+    /// Local tools plus the allowlisted official ones. A listing after a failed
+    /// connection or dropped session returns at once and the client is notified
+    /// when the tools come back. The second value is false when the bridge
+    /// returned nothing, so the list must not be cached.
+    async fn listed_tools(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        protocol: Option<rmcp::model::ProtocolVersion>,
+    ) -> (Vec<Tool>, bool) {
+        let mut tools = self.tool_router.list_all();
+        let Some(official) = &self.official else {
+            return (tools, true);
+        };
+        let remote = official.tools_for_listing(peer, protocol).await;
+        let complete = !remote.is_empty();
+        tools.extend(
+            remote
+                .into_iter()
+                .filter(|tool| !self.tool_router.has_route(&tool.name)),
+        );
+        (tools, complete)
+    }
+
+    /// Local tools plus the allowlisted official ones, waiting for the bridge.
+    /// The second value is false when the bridge is enabled but returned
+    /// nothing, so the list must not be cached.
+    #[cfg(test)]
+    async fn all_tools(&self) -> (Vec<Tool>, bool) {
+        let mut tools = self.tool_router.list_all();
+        let Some(official) = &self.official else {
+            return (tools, true);
+        };
+        let remote = official.tools().await;
+        let complete = !remote.is_empty();
+        for tool in remote {
+            if !self.tool_router.has_route(&tool.name) {
+                tools.push(tool);
+            }
+        }
+        (tools, complete)
     }
 }
 
@@ -1620,12 +1675,17 @@ impl MetaAdsServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MetaAdsServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "armavita-meta-ads-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(SERVER_INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "armavita-meta-ads-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(SERVER_INSTRUCTIONS)
     }
 
     /// Same as the generated handler, but with a real cache hint: the catalog
@@ -1636,10 +1696,66 @@ impl ServerHandler for MetaAdsServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(tools_list_result(
-            self.tool_router.list_all(),
-            context.protocol_version(),
-        ))
+        let protocol = context.protocol_version();
+        let (tools, complete) = self
+            .listed_tools(context.peer.clone(), protocol.clone())
+            .await;
+        Ok(tools_list_result(tools, protocol.filter(|_| complete)))
+    }
+
+    /// `subscriptions/listen` (2026-07-28) carries only tool list changes;
+    /// rmcp also intersects this with the request and the capabilities.
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(
+            rmcp::model::SubscriptionFilter::builder()
+                .tools_list_changed()
+                .build(),
+        )
+    }
+
+    /// Keeps the stream open until the client cancels it. While open, the
+    /// bridge sends it a scoped `notifications/tools/list_changed` when the
+    /// official tools come back; the registration ends with this future.
+    async fn listen(
+        &self,
+        context: rmcp::service::SubscriptionContext,
+    ) -> Result<(), rmcp::ErrorData> {
+        let _registration = self
+            .official
+            .as_ref()
+            .filter(|_| context.accepted().tools_list_changed == Some(true))
+            .map(|official| official.subscribers().register(context.sink().clone()));
+        context.cancelled().await;
+        Ok(())
+    }
+
+    /// Local tools first; an unknown name on the official allowlist goes to
+    /// the bridge, everything else gets the router's "tool not found".
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if !self.tool_router.has_route(&request.name)
+            && is_official_tool(&request.name)
+            && let Some(official) = &self.official
+        {
+            let mut result = official
+                .call(&request.name, request.arguments, context.ct)
+                .await;
+            // The official server speaks 2025-06-18 and omits `resultType`;
+            // fill `COMPLETE` like local tool results so 2026-07-28 peers keep
+            // it while rmcp strips it automatically for legacy peers.
+            result
+                .result_type
+                .get_or_insert(rmcp::model::ResultType::COMPLETE);
+            return Ok(rmcp::model::CallToolResponse::Complete(result));
+        }
+        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(context).await
     }
 }
 
@@ -1983,6 +2099,907 @@ mod tests {
             kept, with_schema,
             "older peers must keep every outputSchema"
         );
+    }
+
+    #[tokio::test]
+    async fn official_bridge_adds_allowlisted_remote_tools_to_the_catalog() {
+        use crate::official_bridge::tests::{FAKE_ALLOWED, FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        assert!(server.official.is_some());
+        let local = server.tool_definitions();
+        assert_eq!(local.len(), 131);
+
+        let (tools, complete) = server.all_tools().await;
+        assert!(complete);
+        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names[..131],
+            local
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>()[..]
+        );
+        for name in FAKE_ALLOWED {
+            assert!(names.contains(&name), "{name}");
+        }
+        for name in FAKE_BLOCKED {
+            assert!(!names.contains(&name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_official_bridge_keeps_local_tools_and_marks_list_incomplete() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/ads", probe.local_addr().unwrap());
+        drop(probe);
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp(&url),
+        )
+        .unwrap();
+
+        let (tools, complete) = server.all_tools().await;
+        assert!(!complete);
+        assert_eq!(tools.len(), 131);
+    }
+
+    #[test]
+    fn get_info_announces_tool_list_changes() {
+        let info = server().get_info();
+        let tools = info.capabilities.tools.unwrap();
+        assert_eq!(tools.list_changed, Some(true));
+    }
+
+    async fn connect_client(
+        server: MetaAdsServer,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        use rmcp::ServiceExt;
+
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        ().serve(client_io).await.unwrap()
+    }
+
+    #[derive(Clone)]
+    struct ListChangedClient {
+        notified: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl rmcp::ClientHandler for ListChangedClient {
+        fn on_tool_list_changed(
+            &self,
+            _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+        ) -> impl std::future::Future<Output = ()> + Send + '_ {
+            let _ = self.notified.send(());
+            std::future::ready(())
+        }
+    }
+
+    async fn connect_notified_client(
+        server: MetaAdsServer,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, ListChangedClient>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        use rmcp::ServiceExt;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = ListChangedClient { notified: tx }
+            .serve(client_io)
+            .await
+            .unwrap();
+        (client, rx)
+    }
+
+    async fn wait_for_reconnect_stop(
+        bridge: &crate::official_bridge::OfficialBridge,
+        timeout: std::time::Duration,
+    ) {
+        tokio::time::timeout(timeout, async {
+            while bridge.is_reconnecting() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background reconnect loop must stop within timeout");
+    }
+
+    #[tokio::test]
+    async fn first_listing_failure_recovers_in_background_and_notifies_client() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        // First listing fails while the official server is down, returning local tools only.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+
+        // Bring the official server back up; the background task must recover and notify.
+        fake.set_fail_init(false);
+        tokio::time::timeout(Duration::from_secs(3), changed.recv())
+            .await
+            .expect("client must receive tools/list_changed once background reconnect succeeds")
+            .expect("notification channel stayed open");
+
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_recovery_after_failed_listing_notifies_client_once() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(30 * 60),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+
+        // Server recovers during the 60s listing cooldown; an explicit call connects at once.
+        fake.set_fail_init(false);
+        let result = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), changed.recv())
+            .await
+            .expect("recovery via tools/call must notify tools/list_changed")
+            .expect("notification channel stayed open");
+
+        // The incomplete flag was cleared: a second call does not emit a duplicate notice.
+        let second = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(second.is_error, Some(true), "{second:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), changed.recv())
+                .await
+                .is_err(),
+            "no duplicate tools/list_changed after recovery"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        // The sleeping background loop must wake up and exit promptly once Ready.
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_session_listing_returns_at_once_and_notifies_after_reconnect() {
+        use std::time::Duration;
+
+        use crate::official_bridge::tests::{CallAnswer, FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::with_plan([CallAnswer::Unauthorized]).await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+
+        // 401 drops the session via reset() -> State::Broken.
+        let rejected = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(
+                "ads_get_opportunity_score",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+
+        // Slow down the next handshake so blocking would clearly exceed 700 ms.
+        fake.set_init_delay(Duration::from_millis(1_000));
+        let started = std::time::Instant::now();
+        let tools = client.peer().list_all_tools().await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(tools.len(), 131);
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "listing after reset() must not block on handshake; took {elapsed:?}"
+        );
+
+        // Background reconnect finishes and notifies the client.
+        tokio::time::timeout(Duration::from_secs(3), changed.recv())
+            .await
+            .expect("background reconnect from Broken must notify tools/list_changed")
+            .expect("notification channel stayed open");
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_reconnect_deduplicates_and_stops_after_window() {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let cooldown = Duration::from_millis(120);
+        let window = Duration::from_millis(1_000);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            cooldown,
+            window,
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+
+        let (client, mut changed) = connect_notified_client(server).await;
+
+        // First listing fails and schedules one background task; repeated listings do not duplicate it.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert!(bridge.is_reconnecting());
+
+        // Poll until the background loop exits after its retry window.
+        wait_for_reconnect_stop(&bridge, window + Duration::from_secs(2)).await;
+        let max_background_retries =
+            usize::try_from(window.as_millis() / cooldown.as_millis()).unwrap_or(usize::MAX);
+        // 1 initial listing attempt + at most window/cooldown retries (+1 boundary margin).
+        let max_attempts = 1 + max_background_retries + 1;
+        let attempts = fake.rpc_count("initialize");
+        assert!(
+            (2..=max_attempts).contains(&attempts),
+            "expected 2..={max_attempts} attempts for window={window:?}/cooldown={cooldown:?}, got {attempts}"
+        );
+
+        // No further attempts occur after the loop exits, and no false notification was sent.
+        tokio::time::sleep(cooldown * 2).await;
+        assert_eq!(fake.rpc_count("initialize"), attempts);
+        assert!(changed.try_recv().is_err());
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridged_call_normalizes_result_type_for_2026_and_omits_for_2025() {
+        use rmcp::{
+            ClientHandler, ServiceExt,
+            model::{CallToolRequestParams, ClientConfig, ProtocolVersion, ResultType},
+            service::{ClientLifecycleMode, serve_client_with_lifecycle},
+        };
+
+        use crate::official_bridge::tests::{FAKE_TOKEN, FakeOfficial};
+
+        #[derive(Clone)]
+        struct Legacy2025Client;
+
+        impl ClientHandler for Legacy2025Client {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.protocol_version = ProtocolVersion::V_2025_06_18;
+                info
+            }
+        }
+
+        let fake = FakeOfficial::start().await;
+
+        // Peer negotiated on 2026-07-28 via discover MUST receive resultType="complete".
+        let server_2026 = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server_2026.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client_2026 = serve_client_with_lifecycle(
+            (),
+            client_io,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
+        let result_2026 = client_2026
+            .peer()
+            .call_tool(CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result_2026.is_error, Some(true), "{result_2026:?}");
+        assert_eq!(
+            result_2026.result_type,
+            Some(ResultType::COMPLETE),
+            "2026-07-28 peer must receive resultType=complete on bridged calls"
+        );
+        client_2026.cancel().await.unwrap();
+
+        // Peer negotiated on 2025-06-18 MUST have resultType stripped on the wire.
+        let server_2025 = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server_2025.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client_2025 = Legacy2025Client.serve(client_io).await.unwrap();
+        let result_2025 = client_2025
+            .peer()
+            .call_tool(CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result_2025.is_error, Some(true), "{result_2025:?}");
+        assert_eq!(
+            result_2025.result_type, None,
+            "2025-06-18 peer must not receive resultType on the wire"
+        );
+        client_2025.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_client_cancellation_abandons_bridged_call_without_retry() {
+        use std::time::Duration;
+
+        use rmcp::{
+            model::{CallToolRequest, CallToolRequestParams, ClientRequest},
+            service::PeerRequestOptions,
+        };
+
+        use crate::official_bridge::tests::{CallAnswer, FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::with_plan([CallAnswer::Delay(Duration::from_secs(5))]).await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+
+        let handle = client
+            .peer()
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+                    "ads_get_opportunity_score",
+                ))),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle
+            .cancel(Some("client cancelled".into()))
+            .await
+            .unwrap();
+
+        // A follow-up call succeeds right away without waiting for the 5s cancelled call.
+        let started = std::time::Instant::now();
+        let next = client
+            .peer()
+            .call_tool(CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(next.is_error, Some(true), "{next:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            fake.rpc_count("tools/call"),
+            2,
+            "cancelled call must not be retried"
+        );
+        client.cancel().await.unwrap();
+    }
+
+    /// A bridge whose first handshake fails and whose listing cooldown is long,
+    /// so the official tools only come back through an explicit tool call.
+    async fn server_with_recovering_bridge() -> (
+        MetaAdsServer,
+        crate::official_bridge::OfficialBridge,
+        crate::official_bridge::tests::FakeOfficial,
+    ) {
+        use std::time::Duration;
+
+        use crate::official_bridge::{
+            OfficialBridge,
+            tests::{FAKE_TOKEN, FakeOfficial},
+        };
+
+        let fake = FakeOfficial::start().await;
+        fake.set_fail_init(true);
+        let config = MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+            .with_official_mcp(&fake.url);
+        let bridge = OfficialBridge::with_timings(
+            fake.url.clone(),
+            config.access_token.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(30 * 60),
+        );
+        let mut server = MetaAdsServer::new(config).unwrap();
+        server.official = Some(bridge.clone());
+        (server, bridge, fake)
+    }
+
+    /// A client negotiated on 2026-07-28 whose unscoped list-changed handler
+    /// reports through the returned channel.
+    async fn connect_2026_notified_client(
+        server: MetaAdsServer,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, ListChangedClient>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        use rmcp::{
+            ServiceExt,
+            model::ProtocolVersion,
+            service::{ClientLifecycleMode, serve_client_with_lifecycle},
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = serve_client_with_lifecycle(
+            ListChangedClient { notified: tx },
+            client_io,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
+        (client, rx)
+    }
+
+    /// Lists while the official server is down (local tools only), then brings
+    /// it back and recovers the bridge through a bridged call.
+    async fn recover_bridge_through_call(
+        peer: &rmcp::Peer<rmcp::RoleClient>,
+        fake: &crate::official_bridge::tests::FakeOfficial,
+    ) {
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 131);
+        fake.set_fail_init(false);
+        let result = peer
+            .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    async fn wait_for_subscribers(
+        bridge: &crate::official_bridge::OfficialBridge,
+        expected: usize,
+        timeout: std::time::Duration,
+    ) {
+        tokio::time::timeout(timeout, async {
+            while bridge.subscribers().len() != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected} active tool list subscriptions"));
+    }
+
+    #[tokio::test]
+    async fn listen_on_2026_07_28_gets_exactly_one_scoped_list_changed_after_recovery() {
+        use std::time::Duration;
+
+        use rmcp::model::{GetMeta, ServerNotification, SubscriptionFilter};
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        let requested = SubscriptionFilter::builder()
+            .tools_list_changed()
+            .prompts_list_changed()
+            .build();
+        let mut subscription = client.peer().listen(requested).await.unwrap();
+        assert_eq!(
+            subscription.acknowledged(),
+            &SubscriptionFilter::builder().tools_list_changed().build(),
+            "only tools_list_changed is accepted"
+        );
+        wait_for_subscribers(&bridge, 1, Duration::from_secs(2)).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        let notification = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+            .await
+            .expect("subscription must receive tools/list_changed after recovery")
+            .unwrap()
+            .expect("subscription stayed open");
+        assert!(
+            matches!(
+                notification,
+                ServerNotification::ToolListChangedNotification(_)
+            ),
+            "{notification:?}"
+        );
+        assert_eq!(
+            notification.get_meta().subscription_id().as_ref(),
+            Some(subscription.id()),
+            "the notification is scoped to the listen request"
+        );
+
+        // Exactly one: no second scoped notice and no unscoped one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), subscription.next())
+                .await
+                .is_err(),
+            "no second scoped tools/list_changed"
+        );
+        assert!(
+            unscoped.try_recv().is_err(),
+            "a 2026-07-28 peer gets no unscoped tools/list_changed"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+
+        subscription.cancel().await.unwrap();
+        wait_for_subscribers(&bridge, 0, Duration::from_secs(2)).await;
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_2026_07_28_without_listen_gets_no_unscoped_list_changed() {
+        use std::time::Duration;
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), unscoped.recv())
+                .await
+                .is_err(),
+            "a 2026-07-28 peer without subscriptions/listen gets no unscoped notification"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_2025_06_18_still_gets_one_unscoped_list_changed() {
+        use std::time::Duration;
+
+        use rmcp::{
+            ServiceExt,
+            model::{ClientConfig, ErrorCode, ProtocolVersion, SubscriptionFilter},
+            service::ServiceError,
+        };
+
+        use crate::official_bridge::tests::FAKE_ALLOWED;
+
+        #[derive(Clone)]
+        struct Legacy2025Client {
+            notified: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+
+        impl rmcp::ClientHandler for Legacy2025Client {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.protocol_version = ProtocolVersion::V_2025_06_18;
+                info
+            }
+
+            fn on_tool_list_changed(
+                &self,
+                _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+            ) -> impl std::future::Future<Output = ()> + Send + '_ {
+                let _ = self.notified.send(());
+                std::future::ready(())
+            }
+        }
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = Legacy2025Client { notified: tx }
+            .serve(client_io)
+            .await
+            .unwrap();
+
+        // subscriptions/listen does not exist before 2026-07-28.
+        let listen_error = client
+            .peer()
+            .listen(SubscriptionFilter::builder().tools_list_changed().build())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(listen_error, ServiceError::McpError(ref err) if err.code == ErrorCode::METHOD_NOT_FOUND),
+            "{listen_error:?}"
+        );
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        tokio::time::timeout(Duration::from_secs(3), changed.recv())
+            .await
+            .expect("a 2025-06-18 peer still gets the unscoped tools/list_changed")
+            .expect("notification channel stayed open");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), changed.recv())
+                .await
+                .is_err(),
+            "no duplicate tools/list_changed after recovery"
+        );
+        assert_eq!(
+            client.peer().list_all_tools().await.unwrap().len(),
+            131 + FAKE_ALLOWED.len()
+        );
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_listen_is_unregistered_and_gets_nothing_after_recovery() {
+        use std::time::Duration;
+
+        use rmcp::model::SubscriptionFilter;
+
+        let (server, bridge, fake) = server_with_recovering_bridge().await;
+        let (client, mut unscoped) = connect_2026_notified_client(server).await;
+
+        let mut subscription = client
+            .peer()
+            .listen(SubscriptionFilter::builder().tools_list_changed().build())
+            .await
+            .unwrap();
+        wait_for_subscribers(&bridge, 1, Duration::from_secs(2)).await;
+
+        subscription.cancel().await.unwrap();
+        wait_for_subscribers(&bridge, 0, Duration::from_secs(2)).await;
+
+        recover_bridge_through_call(client.peer(), &fake).await;
+
+        // Anything still sent for the cancelled ID would fall back to the
+        // unscoped handler; nothing may arrive.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_500), unscoped.recv())
+                .await
+                .is_err(),
+            "a cancelled subscription receives nothing"
+        );
+        assert!(subscription.next().await.unwrap().is_none());
+        assert_eq!(bridge.subscribers().len(), 0);
+        wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_without_bridge_is_acknowledged_and_stays_open() {
+        use std::time::Duration;
+
+        use rmcp::model::SubscriptionFilter;
+
+        let server = MetaAdsServer::new(MetaConfig::for_test(
+            "https://graph.facebook.com/v27.0",
+            None,
+        ))
+        .unwrap();
+        assert!(server.official.is_none());
+        let (client, _unscoped) = connect_2026_notified_client(server).await;
+
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+        let mut subscription = client.peer().listen(filter.clone()).await.unwrap();
+        assert_eq!(subscription.acknowledged(), &filter);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), subscription.next())
+                .await
+                .is_err(),
+            "the stream stays open until cancelled"
+        );
+        assert!(subscription.end().is_none());
+        subscription.cancel().await.unwrap();
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_listing_after_a_bridge_failure_answers_at_once_with_local_tools() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/ads", probe.local_addr().unwrap());
+        drop(probe);
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp(&url),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+
+        // The first listing waits for the (failing) handshake.
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        // During the cooldown the listing must not touch the network.
+        let started = std::time::Instant::now();
+        let tools = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.peer().list_all_tools(),
+        )
+        .await
+        .expect("listing during the cooldown must answer at once")
+        .unwrap();
+        assert_eq!(tools.len(), 131);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_call_tool_forwards_only_allowlisted_official_tools() {
+        use crate::official_bridge::tests::{FAKE_ALLOWED, FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+
+        let tools = client.peer().list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+
+        let result = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_get_errors").with_arguments(
+                    serde_json::json!({ "ad_account_id": "act_1" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({
+                "echo_name": "ads_get_errors",
+                "echo_arguments": { "ad_account_id": "act_1" },
+            }))
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+
+        // A tool the official server lists but the allowlist blocks is unknown here.
+        let blocked = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(FAKE_BLOCKED[0]))
+            .await;
+        assert!(
+            blocked.is_err() || blocked.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            fake.rpc_count("tools/call"),
+            1,
+            "blocked tools never reach Meta"
+        );
+        client.cancel().await.unwrap();
+    }
+
+    #[test]
+    fn toolsets_without_official_disable_the_bridge() {
+        let config = || {
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp("http://127.0.0.1:9/ads")
+        };
+        let insights = MetaAdsServer::new(config().with_toolsets("insights")).unwrap();
+        assert!(insights.official.is_none());
+        let with_official =
+            MetaAdsServer::new(config().with_toolsets("insights,official")).unwrap();
+        assert!(with_official.official.is_some());
+        assert!(MetaAdsServer::new(config()).unwrap().official.is_some());
+        assert!(server().official.is_none(), "for_test keeps the bridge off");
     }
 
     #[test]

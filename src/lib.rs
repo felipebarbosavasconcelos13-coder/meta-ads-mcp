@@ -45,12 +45,14 @@ mod meta_ids;
 mod mutation_plan;
 mod mutation_result;
 mod node_identity;
+mod official_bridge;
 mod pages;
 mod previews;
 mod reports;
 mod safety;
 mod server;
 mod targeting_search;
+mod tool_list_subscribers;
 mod toolsets;
 
 pub use auth::{AuthError, LoginOutcome, login};

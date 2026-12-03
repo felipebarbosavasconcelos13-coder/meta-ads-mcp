@@ -96,6 +96,8 @@ Outros apps (Cursor, Codex, VS Code etc.) usam os mesmos três itens: o executá
 | --- | --- |
 | `META_MEDIA_ROOT` | Pasta única de onde o servidor lê mídias e onde grava relatórios CSV. |
 | `META_ADS_TOOLSETS` | Carrega só alguns grupos de ferramentas, por exemplo `insights,audiences`. O grupo `core` está sempre ligado. Sem a variável, todas as ferramentas ficam ativas. |
+| `META_ADS_OFFICIAL_MCP=off` | Desliga a ponte para o MCP oficial da Meta. Ligada, ela traz 24 ferramentas só de leitura (opportunity score, benchmarks, anomalias, diagnósticos de catálogo e pixel etc.) com o mesmo token, que precisa do escopo `ads_mcp_management`. Se a lista de `META_ADS_TOOLSETS` não incluir `official`, a ponte também fica desligada. Detalhes em [SETUP.md](SETUP.md#official-meta-mcp-bridge). |
+| `META_ADS_OFFICIAL_MCP_URL` | Troca o endereço do MCP oficial (padrão `https://mcp.facebook.com/ads`). Precisa ser `https`; `http` só para `localhost`. |
 | `META_APPSECRET_PROOF=1` + `META_APP_SECRET` | Assina cada chamada com a chave secreta do app (mais segurança). A chave precisa ser do mesmo app que gerou o token. |
 
 Reinicie o app depois de salvar.

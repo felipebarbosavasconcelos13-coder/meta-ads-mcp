@@ -20,10 +20,12 @@ pub(crate) enum Toolset {
     Business,
     Automation,
     Planning,
+    /// Read-only tools proxied from Meta's official MCP server.
+    Official,
 }
 
 impl Toolset {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Core,
         Self::Insights,
         Self::Audiences,
@@ -33,6 +35,7 @@ impl Toolset {
         Self::Business,
         Self::Automation,
         Self::Planning,
+        Self::Official,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -46,6 +49,7 @@ impl Toolset {
             Self::Business => "business",
             Self::Automation => "automation",
             Self::Planning => "planning",
+            Self::Official => "official",
         }
     }
 
@@ -186,6 +190,7 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "list_reach_frequency_predictions"
         | "create_reach_frequency_prediction"
         | "search_ads_archive" => Planning,
+        name if crate::official_bridge::is_allowlisted(name) => Official,
         _ => return None,
     })
 }
@@ -252,5 +257,13 @@ mod tests {
         assert_eq!(toolset_of("list_campaigns"), Some(Toolset::Core));
         assert_eq!(toolset_of("send_capi_events"), Some(Toolset::Measurement));
         assert_eq!(toolset_of("not_a_tool"), None);
+    }
+
+    #[test]
+    fn every_official_tool_belongs_to_the_official_toolset() {
+        for name in crate::official_bridge::READ_ALLOWLIST {
+            assert_eq!(toolset_of(name), Some(Toolset::Official), "{name}");
+        }
+        assert_eq!(toolset_of("ads_pixel_event_delete"), None);
     }
 }
