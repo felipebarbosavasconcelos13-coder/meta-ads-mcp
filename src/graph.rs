@@ -1447,6 +1447,9 @@ fn meta_error_hint(code: Option<i64>, subcode: Option<i64>) -> Option<&'static s
         (_, Some(1_885_183)) => {
             "The promoted post was created by an app in development mode; use a post created by a live app or an existing Page post"
         }
+        (_, Some(1_885_014)) => {
+            "Meta rejected the ad set promoted_object; for a custom conversion send only custom_conversion_id, without pixel_id or custom_event_type"
+        }
         (_, Some(1_885_760)) => {
             "Meta rejected the ad set: its budget conflicts with a campaign budget (CBO), or its optimization goal or destination does not fit the campaign objective"
         }
@@ -2464,6 +2467,7 @@ mod tests {
         assert!(hint(100, Some(1_885_183)).contains("development mode"));
         assert!(hint(100, Some(1_885_650)).contains("creative"));
         assert!(hint(100, Some(1_885_760)).contains("ad set"));
+        assert!(hint(100, Some(1_885_014)).contains("custom_conversion_id"));
         assert!(hint(190, Some(463)).contains("expired"));
         assert!(hint(190, None).contains("access token"));
         assert!(hint(200, None).contains("permission"));
