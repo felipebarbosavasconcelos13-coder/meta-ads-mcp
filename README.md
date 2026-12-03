@@ -35,7 +35,10 @@ It also bridges **24 read-only tools** from Meta's official Ads MCP (`https://mc
 that have no native equivalent: opportunity score, benchmarks, anomalies, advertiser context,
 help articles, catalog and pixel diagnostics, and lift-test reads. They use the same
 `META_ACCESS_TOKEN` (it needs the `ads_mcp_management` scope); set `META_ADS_OFFICIAL_MCP=off` to
-turn the bridge off. [Official MCP bridge](docs/SETUP.md#official-meta-mcp-bridge).
+turn the bridge off. `META_ADS_OFFICIAL_WRITES=on` also bridges 10 official write tools (lift
+tests, Instagram boosts, pixel events and parameters, catalog video templates); they need the same
+explicit acknowledgements as local writes and are never retried.
+[Official MCP bridge](docs/SETUP.md#official-meta-mcp-bridge).
 
 ## Why we rebuilt it in Rust
 

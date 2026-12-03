@@ -105,7 +105,7 @@ to a comma-separated list of groups:
 | `business` | Business assets, partnership permissions, Threads and Page-backed Instagram accounts |
 | `automation` | Ad rules, studies, value rules |
 | `planning` | Reach and frequency predictions, Ad Library search |
-| `official` | Read-only tools bridged from Meta's official MCP (see below) |
+| `official` | Tools bridged from Meta's official MCP (see below) |
 
 For example, `META_ADS_TOOLSETS=insights,audiences`. Unset, empty or `all` keeps every tool, and
 an unknown name stops the server at startup. Tools outside the selection are neither listed nor
@@ -114,7 +114,8 @@ callable. A list without `official` turns the official MCP bridge off.
 ## Official Meta MCP bridge
 
 The server also exposes read-only tools from Meta's official Ads MCP
-(`https://mcp.facebook.com/ads`) that have no native equivalent here. Only these 24 are bridged:
+(`https://mcp.facebook.com/ads`) that have no native equivalent here. These 24 are bridged, plus
+10 write tools when writes are on (see **Writes** below):
 
 | Area | Tools |
 | --- | --- |
@@ -142,7 +143,31 @@ The server also exposes read-only tools from Meta's official Ads MCP
   - `OFFICIAL_MCP_ERROR`: the official server rejected the call (JSON-RPC code included);
   - `OFFICIAL_MCP_UNAVAILABLE`, `OFFICIAL_MCP_TIMEOUT`, `OFFICIAL_MCP_CANCELLED`;
   - `AUTH_REQUIRED`: no token, or the token was rejected.
-- **Writes:** none. Official write tools are not bridged.
+  - `OFFICIAL_WRITES_DISABLED`: an official write was called while writes are off;
+  - `OFFICIAL_MCP_OUTCOME_UNKNOWN`: the connection failed (or the call was cancelled) after a
+    write was sent. Meta may or may not have applied it; read the current state and reconcile
+    before trying again.
+- **Writes:** off by default. `META_ADS_OFFICIAL_WRITES=on` (also `1`, `true` or `yes`; any
+  other value except `off`, `0`, `false` or `no` stops the server at startup) adds 10 tools:
+
+  | Kind | Tools |
+  | --- | --- |
+  | Additive (`destructiveHint=false`) | `ads_experiment_lift_create_test`, `ads_boost_ig_post`, `ads_pixel_event_create`, `ads_pixel_parameter_create`, `ads_catalog_create_video_template` |
+  | Destructive (`destructiveHint=true`) | `ads_pixel_event_update`, `ads_pixel_event_delete`, `ads_pixel_parameter_update`, `ads_pixel_parameter_delete`, `ads_catalog_delete_video_template` |
+
+  - **Confirmation:** like local writes, every call needs `apply_acknowledgement` set to
+    `APPLY_LIVE_META_ADS_CHANGES`, and the three deletions also need `removal_acknowledgement`
+    set to `CONFIRM_META_ADS_REMOVALS`, passed only after the operator approved that exact call.
+    The bridge adds both to the listed input schema, checks them before any network access and
+    strips them before forwarding, so Meta never receives them.
+  - **Annotations:** the bridge replaces Meta's hints: writes are `readOnlyHint=false` and
+    `idempotentHint=false`, with `destructiveHint` as in the table; reads are `readOnlyHint=true`.
+  - **One-shot:** writes are never retried, not even on a fresh session. Reads still retry once
+    after a dropped connection.
+- **Never bridged:** `ads_log_ui_interaction`, `ads_get_ad_preview_screenshot`,
+  `ads_creative_upload_local_image`, `ads_finalize_local_ad_image_upload`,
+  `ads_delete_local_ad_image` and `offer_report` only work inside Meta's app; they are never
+  listed or forwarded, whatever the settings.
 
 ## Media uploads
 

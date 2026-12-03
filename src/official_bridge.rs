@@ -2,11 +2,15 @@
 
 //! Bridge to Meta's official Ads MCP server (`https://mcp.facebook.com/ads`).
 //!
-//! Only tools on [`READ_ALLOWLIST`] are exposed: read-only tools that have no
-//! native equivalent in this server. The bridge connects on first use, keeps
-//! one session, caches the filtered remote catalog and forwards calls. It
-//! never logs headers or the token, keeps no HTTP error bodies, and reports
-//! failures without provider text.
+//! Tools on [`READ_ALLOWLIST`] are exposed: read-only tools that have no
+//! native equivalent in this server. Tools on [`WRITE_ALLOWLIST`] are exposed
+//! only with `META_ADS_OFFICIAL_WRITES=on`; they require the same explicit
+//! acknowledgements as local writes, which the bridge strips before
+//! forwarding, and they are never retried. Tools on [`NEVER_FORWARD`] are never
+//! exposed. Annotations sent by Meta are replaced with this server's own. The
+//! bridge connects on first use, keeps one session, caches the filtered remote
+//! catalog and forwards calls. It never logs headers or the token, keeps no
+//! HTTP error bodies, and reports failures without provider text.
 
 use std::{
     sync::{
@@ -20,7 +24,7 @@ use rmcp::{
     RoleClient, RoleServer, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-        JsonObject, ProtocolVersion, Tool,
+        JsonObject, ProtocolVersion, Tool, ToolAnnotations,
     },
     service::{ClientInitializeError, Peer, RunningService, ServiceError},
     transport::{
@@ -35,12 +39,19 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::AccessToken,
     error::{MetaErrorDetails, PublicError, PublicErrorDetails, ToolResponse},
+    mutation_plan::APPLY_ACKNOWLEDGEMENT,
+    safety::{REMOVAL_ACKNOWLEDGEMENT, validate_removal_acknowledgement},
     tool_list_subscribers::ToolListSubscribers,
 };
 
 pub(crate) const OFFICIAL_MCP_ENV: &str = "META_ADS_OFFICIAL_MCP";
 pub(crate) const OFFICIAL_MCP_URL_ENV: &str = "META_ADS_OFFICIAL_MCP_URL";
 pub(crate) const DEFAULT_OFFICIAL_MCP_URL: &str = "https://mcp.facebook.com/ads";
+pub(crate) const OFFICIAL_WRITES_ENV: &str = "META_ADS_OFFICIAL_WRITES";
+/// Argument every bridged write must carry; stripped before forwarding.
+const APPLY_ACKNOWLEDGEMENT_FIELD: &str = "apply_acknowledgement";
+/// Argument bridged removals must also carry; stripped before forwarding.
+const REMOVAL_ACKNOWLEDGEMENT_FIELD: &str = "removal_acknowledgement";
 
 /// Phase 1: read-only official tools with no native equivalent.
 pub(crate) const READ_ALLOWLIST: [&str; 24] = [
@@ -70,6 +81,49 @@ pub(crate) const READ_ALLOWLIST: [&str; 24] = [
     "ads_pixel_parameter_read",
 ];
 
+/// Phase 2: official write tools, exposed only with `META_ADS_OFFICIAL_WRITES=on`.
+/// The first five only add state; the rest change or remove existing state.
+pub(crate) const WRITE_ALLOWLIST: [&str; 10] = [
+    "ads_experiment_lift_create_test",
+    "ads_boost_ig_post",
+    "ads_pixel_event_create",
+    "ads_pixel_parameter_create",
+    "ads_catalog_create_video_template",
+    "ads_pixel_event_update",
+    "ads_pixel_event_delete",
+    "ads_pixel_parameter_update",
+    "ads_pixel_parameter_delete",
+    "ads_catalog_delete_video_template",
+];
+
+/// Writes that change or remove existing state (`destructiveHint=true`).
+const DESTRUCTIVE_WRITES: [&str; 5] = [
+    "ads_pixel_event_update",
+    "ads_pixel_event_delete",
+    "ads_pixel_parameter_update",
+    "ads_pixel_parameter_delete",
+    "ads_catalog_delete_video_template",
+];
+
+/// Writes that remove state and so also need `CONFIRM_META_ADS_REMOVALS`,
+/// like local deletions.
+const REMOVAL_WRITES: [&str; 3] = [
+    "ads_pixel_event_delete",
+    "ads_pixel_parameter_delete",
+    "ads_catalog_delete_video_template",
+];
+
+/// Official tools that only work inside Meta's own app. They are never
+/// listed or forwarded, whatever the configuration.
+pub(crate) const NEVER_FORWARD: [&str; 6] = [
+    "ads_log_ui_interaction",
+    "ads_get_ad_preview_screenshot",
+    "ads_creative_upload_local_image",
+    "ads_finalize_local_ad_image_upload",
+    "ads_delete_local_ad_image",
+    "offer_report",
+];
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// After a failed connection, listings wait this long before trying again.
@@ -83,11 +137,40 @@ pub(crate) fn is_read_allowlisted(name: &str) -> bool {
     READ_ALLOWLIST.contains(&name)
 }
 
-/// Tools currently exposed by the bridge. Phase 1 is read-only; when phase 2
-/// writes are added behind `META_ADS_OFFICIAL_WRITES=on`, this list will grow
-/// while [`READ_ALLOWLIST`] stays strictly read-only.
+pub(crate) fn is_write_allowlisted(name: &str) -> bool {
+    WRITE_ALLOWLIST.contains(&name)
+}
+
+fn is_destructive_write(name: &str) -> bool {
+    DESTRUCTIVE_WRITES.contains(&name)
+}
+
+fn is_removal_write(name: &str) -> bool {
+    REMOVAL_WRITES.contains(&name)
+}
+
+/// Official tools this server may bridge in some configuration: reads always,
+/// writes only with `META_ADS_OFFICIAL_WRITES=on` (see [`OfficialBridge::exposes`]).
+/// Tools on [`NEVER_FORWARD`] are on neither list.
 pub(crate) fn is_allowlisted(name: &str) -> bool {
-    is_read_allowlisted(name)
+    is_read_allowlisted(name) || is_write_allowlisted(name)
+}
+
+fn is_exposed(name: &str, writes_enabled: bool) -> bool {
+    !NEVER_FORWARD.contains(&name)
+        && (is_read_allowlisted(name) || (writes_enabled && is_write_allowlisted(name)))
+}
+
+/// Parse `META_ADS_OFFICIAL_WRITES`: off unless set to on, 1, true or yes.
+pub(crate) fn official_writes(raw: Option<&str>) -> Result<bool, String> {
+    let value = raw.map(|value| value.trim().to_ascii_lowercase());
+    match value.as_deref() {
+        None | Some("" | "off" | "0" | "false" | "no") => Ok(false),
+        Some("on" | "1" | "true" | "yes") => Ok(true),
+        Some(_) => Err(format!(
+            "{OFFICIAL_WRITES_ENV} must be on, off, 1, 0, true, false, yes or no"
+        )),
+    }
 }
 
 /// Only read-only tools on [`READ_ALLOWLIST`] may be sent twice after a
@@ -190,6 +273,8 @@ impl ListingPeer {
 #[derive(Clone)]
 pub(crate) struct OfficialBridge {
     inner: Arc<Inner>,
+    /// `META_ADS_OFFICIAL_WRITES=on`: list and forward [`WRITE_ALLOWLIST`] too.
+    writes_enabled: bool,
 }
 
 struct Inner {
@@ -215,6 +300,7 @@ impl std::fmt::Debug for OfficialBridge {
         formatter
             .debug_struct("OfficialBridge")
             .field("url", &self.inner.url)
+            .field("writes_enabled", &self.writes_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -275,7 +361,19 @@ impl OfficialBridge {
                 retry_cooldown,
                 background_retry_window,
             }),
+            writes_enabled: false,
         }
+    }
+
+    /// Expose and forward the phase 2 writes (`META_ADS_OFFICIAL_WRITES=on`).
+    pub(crate) fn with_writes(mut self, enabled: bool) -> Self {
+        self.writes_enabled = enabled;
+        self
+    }
+
+    /// Whether this bridge lists and forwards `name` in its configuration.
+    pub(crate) fn exposes(&self, name: &str) -> bool {
+        is_exposed(name, self.writes_enabled)
     }
 
     /// The allowlisted remote tools, connecting if needed. Empty when the
@@ -363,7 +461,10 @@ impl OfficialBridge {
         arguments: Option<JsonObject>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        if !is_allowlisted(name) {
+        if !self.exposes(name) {
+            if is_write_allowlisted(name) {
+                return error_result(writes_disabled_error());
+            }
             return error_result(PublicError {
                 code: "TOOL_NOT_ALLOWED".to_owned(),
                 message: "This official Meta tool is not enabled in this server".to_owned(),
@@ -372,6 +473,16 @@ impl OfficialBridge {
                 details: PublicErrorDetails::default(),
             });
         }
+        let write = is_write_allowlisted(name);
+        let arguments = if write {
+            match strip_acknowledgements(name, arguments) {
+                Ok(arguments) => Some(arguments),
+                Err(error) => return error_result(error),
+            }
+        } else {
+            arguments
+        };
+        // Writes are one-shot: a retry could apply the same change twice.
         let attempts = if retry_is_safe(name) { 2 } else { 1 };
         for attempt in 0..attempts {
             // An explicit call may reconnect at once, without the listing cooldown.
@@ -397,6 +508,10 @@ impl OfficialBridge {
                 biased;
                 () = ct.cancelled() => {
                     tracing::info!(tool = name, "official MCP call cancelled");
+                    // The write may already have reached Meta.
+                    if write {
+                        return error_result(outcome_unknown_error());
+                    }
                     return error_result(cancelled_error());
                 }
                 outcome = call_future => outcome,
@@ -412,6 +527,9 @@ impl OfficialBridge {
                 Err(_) => {
                     tracing::warn!(tool = name, "official MCP call timed out");
                     self.reset(&client);
+                    if write {
+                        return error_result(outcome_unknown_error());
+                    }
                     return error_result(PublicError {
                         code: "OFFICIAL_MCP_TIMEOUT".to_owned(),
                         message: "The official Meta MCP server did not answer in time".to_owned(),
@@ -423,6 +541,9 @@ impl OfficialBridge {
             };
             if ct.is_cancelled() || matches!(error, ServiceError::Cancelled { .. }) {
                 tracing::info!(tool = name, "official MCP call cancelled");
+                if write {
+                    return error_result(outcome_unknown_error());
+                }
                 return error_result(cancelled_error());
             }
             tracing::warn!(
@@ -446,6 +567,17 @@ impl OfficialBridge {
             if service_error_is_auth(&error) {
                 self.reset(&client);
                 return error_result(auth_rejected_error());
+            }
+            if write {
+                // The request may have been applied before the failure: never
+                // resend it, not even on a fresh session.
+                if matches!(
+                    error,
+                    ServiceError::TransportSend(_) | ServiceError::TransportClosed
+                ) {
+                    self.reset(&client);
+                }
+                return error_result(outcome_unknown_error());
             }
             match error {
                 // The session broke: drop it and, for reads, try once more.
@@ -528,8 +660,11 @@ impl OfficialBridge {
                 _ => {}
             }
         }
-        let outcome =
-            tokio::time::timeout(self.inner.connect_timeout, connect(&self.inner.url, token)).await;
+        let outcome = tokio::time::timeout(
+            self.inner.connect_timeout,
+            connect(&self.inner.url, token, self.writes_enabled),
+        )
+        .await;
         let (result, notify_peer) = {
             let mut state = lock(&self.inner.state);
             match outcome {
@@ -721,7 +856,11 @@ fn session_alive(client: &Client) -> bool {
     !client.is_closed() && !client.peer().is_transport_closed()
 }
 
-async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), ConnectFailure> {
+async fn connect(
+    url: &str,
+    token: &AccessToken,
+    writes_enabled: bool,
+) -> Result<(Client, Vec<Tool>), ConnectFailure> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
         .auth_header(token.expose().to_owned());
     config.max_json_response_size = MAX_RESPONSE_BYTES;
@@ -748,10 +887,118 @@ async fn connect(url: &str, token: &AccessToken) -> Result<(Client, Vec<Tool>), 
     })?;
     let mut allowed = tools
         .into_iter()
-        .filter(|tool| is_allowlisted(&tool.name))
+        .filter(|tool| is_exposed(&tool.name, writes_enabled))
+        .filter_map(prepare_tool)
         .collect::<Vec<_>>();
     allowed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((client, allowed))
+}
+
+/// Replace Meta's annotations with this server's own and, for writes, publish
+/// the acknowledgement arguments. A write whose schema cannot take them (or
+/// already defines them) is hidden rather than exposed without confirmation.
+fn prepare_tool(mut tool: Tool) -> Option<Tool> {
+    let title = tool
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.title.clone());
+    let base = title.map_or_else(ToolAnnotations::new, ToolAnnotations::with_title);
+    if !is_write_allowlisted(&tool.name) {
+        tool.annotations = Some(base.read_only(true).open_world(true));
+        return Some(tool);
+    }
+    let destructive = is_destructive_write(&tool.name);
+    tool.annotations = Some(
+        base.read_only(false)
+            .destructive(destructive)
+            .idempotent(false)
+            .open_world(true),
+    );
+    let mut schema = (*tool.input_schema).clone();
+    let mut acknowledgements = vec![(
+        APPLY_ACKNOWLEDGEMENT_FIELD,
+        APPLY_ACKNOWLEDGEMENT,
+        "Pass APPLY_LIVE_META_ADS_CHANGES exactly, only after the operator approved this exact call. Not sent to Meta.",
+    )];
+    if is_removal_write(&tool.name) {
+        acknowledgements.push((
+            REMOVAL_ACKNOWLEDGEMENT_FIELD,
+            REMOVAL_ACKNOWLEDGEMENT,
+            "Pass CONFIRM_META_ADS_REMOVALS exactly, only after the operator approved this removal. Not sent to Meta.",
+        ));
+    }
+    let properties = schema
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(properties) = properties.as_object_mut() else {
+        tracing::warn!(tool = %tool.name, "official write tool has an unusable input schema; hidden");
+        return None;
+    };
+    for (field, phrase, description) in &acknowledgements {
+        if properties.contains_key(*field) {
+            tracing::warn!(tool = %tool.name, "official write tool already defines {field}; hidden");
+            return None;
+        }
+        properties.insert(
+            (*field).to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "description": description,
+                "minLength": phrase.len(),
+                "maxLength": phrase.len(),
+                "pattern": format!("^{phrase}$"),
+            }),
+        );
+    }
+    let required = schema
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(required) = required.as_array_mut() else {
+        tracing::warn!(tool = %tool.name, "official write tool has an unusable input schema; hidden");
+        return None;
+    };
+    for (field, _, _) in &acknowledgements {
+        required.push(Value::String((*field).to_owned()));
+    }
+    tool.input_schema = Arc::new(schema);
+    let note = if destructive {
+        " Bridged live Meta write that changes or removes existing state: one-shot, never retried; reconcile an unknown outcome by reading before trying again."
+    } else {
+        " Bridged live Meta write: one-shot, never retried; reconcile an unknown outcome by reading before trying again."
+    };
+    let description = tool.description.take().unwrap_or_default();
+    tool.description = Some(
+        format!("{description}{note}")
+            .trim_start()
+            .to_owned()
+            .into(),
+    );
+    Some(tool)
+}
+
+/// Check and remove the acknowledgement arguments of a bridged write, so
+/// Meta only receives its own arguments.
+fn strip_acknowledgements(
+    name: &str,
+    arguments: Option<JsonObject>,
+) -> Result<JsonObject, PublicError> {
+    let mut arguments = arguments.unwrap_or_default();
+    let apply = arguments.remove(APPLY_ACKNOWLEDGEMENT_FIELD);
+    if apply.as_ref().and_then(Value::as_str) != Some(APPLY_ACKNOWLEDGEMENT) {
+        return Err(PublicError::invalid_input(
+            "The live-change acknowledgement for this official Meta write is missing or invalid",
+            "Show the operator the exact tool and arguments, obtain explicit approval, then pass APPLY_LIVE_META_ADS_CHANGES exactly as apply_acknowledgement",
+        ));
+    }
+    let removal = arguments.remove(REMOVAL_ACKNOWLEDGEMENT_FIELD);
+    let removal = match &removal {
+        None => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        // A non-string value can never be the exact phrase.
+        Some(_) => Some(""),
+    };
+    validate_removal_acknowledgement(is_removal_write(name), removal)?;
+    Ok(arguments)
 }
 
 fn init_error_is_auth(error: &ClientInitializeError) -> bool {
@@ -915,6 +1162,31 @@ fn cancelled_error() -> PublicError {
     }
 }
 
+fn writes_disabled_error() -> PublicError {
+    PublicError {
+        code: "OFFICIAL_WRITES_DISABLED".to_owned(),
+        message: "Official Meta write tools are disabled in this server".to_owned(),
+        retryable: false,
+        action: Some(format!(
+            "Ask the operator to set {OFFICIAL_WRITES_ENV}=on and restart, or use a local tool"
+        )),
+        details: PublicErrorDetails::default(),
+    }
+}
+
+fn outcome_unknown_error() -> PublicError {
+    PublicError {
+        code: "OFFICIAL_MCP_OUTCOME_UNKNOWN".to_owned(),
+        message: "The connection to the official Meta MCP server failed after the write was sent; Meta may or may not have applied it".to_owned(),
+        retryable: false,
+        action: Some(
+            "Read the current state with the matching read tool and reconcile before trying again; never resend blindly"
+                .to_owned(),
+        ),
+        details: PublicErrorDetails::default(),
+    }
+}
+
 fn unavailable_error() -> PublicError {
     PublicError {
         code: "OFFICIAL_MCP_UNAVAILABLE".to_owned(),
@@ -952,8 +1224,10 @@ pub(crate) mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        BridgeError, ConnectFailure, DEFAULT_OFFICIAL_MCP_URL, OfficialBridge, READ_ALLOWLIST,
-        Snapshot, connect, is_allowlisted, is_read_allowlisted, official_url, retry_is_safe,
+        BridgeError, ConnectFailure, DEFAULT_OFFICIAL_MCP_URL, DESTRUCTIVE_WRITES, NEVER_FORWARD,
+        OfficialBridge, READ_ALLOWLIST, REMOVAL_WRITES, Snapshot, WRITE_ALLOWLIST, connect,
+        is_allowlisted, is_read_allowlisted, is_write_allowlisted, official_url, official_writes,
+        retry_is_safe,
     };
     use crate::config::MetaConfig;
 
@@ -964,11 +1238,28 @@ pub(crate) mod tests {
         "ads_get_opportunity_score",
         "ads_get_errors",
     ];
-    /// Tools the fake server lists that must never be exposed.
+    /// Tools the fake server lists that are not exposed by default (writes
+    /// stay off unless enabled; `ads_log_ui_interaction` is never exposed).
     pub(crate) const FAKE_BLOCKED: [&str; 3] = [
         "ads_pixel_event_delete",
         "ads_log_ui_interaction",
         "ads_boost_ig_post",
+    ];
+    /// The other writes and never-forwarded tools, so the fake lists all of them.
+    const FAKE_EXTRA: [&str; 13] = [
+        "ads_experiment_lift_create_test",
+        "ads_pixel_event_create",
+        "ads_pixel_parameter_create",
+        "ads_catalog_create_video_template",
+        "ads_pixel_event_update",
+        "ads_pixel_parameter_update",
+        "ads_pixel_parameter_delete",
+        "ads_catalog_delete_video_template",
+        "ads_get_ad_preview_screenshot",
+        "ads_creative_upload_local_image",
+        "ads_finalize_local_ad_image_upload",
+        "ads_delete_local_ad_image",
+        "offer_report",
     ];
     const FAKE_SESSION: &str = "fake-session-1";
 
@@ -1249,14 +1540,28 @@ pub(crate) mod tests {
                 })
             }
             Some("tools/list") => {
+                // Meta's annotations are deliberately wrong: the bridge must
+                // replace them.
                 let tools = FAKE_ALLOWED
                     .iter()
                     .chain(FAKE_BLOCKED.iter())
+                    .chain(FAKE_EXTRA.iter())
                     .map(|name| {
                         json!({
                             "name": name,
                             "description": format!("fake {name}"),
-                            "inputSchema": { "type": "object" }
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "pixel_id": { "type": "string" } },
+                                "required": ["pixel_id"]
+                            },
+                            "annotations": {
+                                "title": format!("Fake {name}"),
+                                "readOnlyHint": !name.contains("_read"),
+                                "destructiveHint": false,
+                                "idempotentHint": true,
+                                "openWorldHint": false
+                            }
                         })
                     })
                     .collect::<Vec<_>>();
@@ -1505,11 +1810,12 @@ pub(crate) mod tests {
 
         for name in FAKE_BLOCKED {
             let result = bridge.call(name, None, CancellationToken::new()).await;
-            assert_eq!(
-                error_code(&result).as_deref(),
-                Some("TOOL_NOT_ALLOWED"),
-                "{name}"
-            );
+            let expected = if is_write_allowlisted(name) {
+                "OFFICIAL_WRITES_DISABLED"
+            } else {
+                "TOOL_NOT_ALLOWED"
+            };
+            assert_eq!(error_code(&result).as_deref(), Some(expected), "{name}");
         }
         assert!(fake.seen().is_empty(), "{:?}", fake.seen());
     }
@@ -1967,7 +2273,7 @@ pub(crate) mod tests {
         fake.set_init_answer(InitAnswer::InvalidJson200);
         let access_token = token().unwrap();
 
-        let connect_outcome = connect(&fake.url, &access_token).await;
+        let connect_outcome = connect(&fake.url, &access_token, false).await;
         assert!(matches!(
             connect_outcome,
             Err(ConnectFailure::Unavailable("initialize failed"))
@@ -1987,33 +2293,388 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn allowlist_is_read_only_phase_one() {
+    fn allowlists_are_disjoint_and_only_reads_retry() {
         assert_eq!(READ_ALLOWLIST.len(), 24);
         for name in READ_ALLOWLIST {
             assert!(is_read_allowlisted(name), "{name}");
+            assert!(!is_write_allowlisted(name), "{name}");
             assert!(is_allowlisted(name), "{name}");
             assert!(retry_is_safe(name), "{name}");
         }
-        // Phase 2 writes and blocked/local tools must never enter the read
-        // allowlist or become retryable.
-        for blocked in [
-            "ads_experiment_lift_create_test",
-            "ads_boost_ig_post",
-            "ads_pixel_event_create",
-            "ads_pixel_parameter_create",
-            "ads_catalog_create_video_template",
-            "ads_pixel_event_update",
-            "ads_pixel_event_delete",
-            "ads_pixel_parameter_update",
-            "ads_pixel_parameter_delete",
-            "ads_catalog_delete_video_template",
-            "ads_log_ui_interaction",
-            "offer_report",
-            "list_campaigns",
+        // Phase 2 writes never enter the read allowlist nor become retryable.
+        for name in WRITE_ALLOWLIST {
+            assert!(!is_read_allowlisted(name), "{name}");
+            assert!(is_write_allowlisted(name), "{name}");
+            assert!(is_allowlisted(name), "{name}");
+            assert!(!retry_is_safe(name), "{name}");
+        }
+        for name in DESTRUCTIVE_WRITES.into_iter().chain(REMOVAL_WRITES) {
+            assert!(is_write_allowlisted(name), "{name}");
+        }
+        for name in REMOVAL_WRITES {
+            assert!(DESTRUCTIVE_WRITES.contains(&name), "{name}");
+        }
+        for name in NEVER_FORWARD.into_iter().chain(["list_campaigns"]) {
+            assert!(!is_allowlisted(name), "{name}");
+            assert!(!retry_is_safe(name), "{name}");
+            for writes in [false, true] {
+                assert!(!super::is_exposed(name, writes), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn official_writes_switch_defaults_off_and_accepts_only_known_values() {
+        for off in [
+            None,
+            Some(""),
+            Some(" off "),
+            Some("0"),
+            Some("FALSE"),
+            Some("no"),
         ] {
-            assert!(!is_read_allowlisted(blocked), "{blocked}");
-            assert!(!is_allowlisted(blocked), "{blocked}");
-            assert!(!retry_is_safe(blocked), "{blocked}");
+            assert_eq!(official_writes(off), Ok(false), "{off:?}");
+        }
+        for on in [
+            Some("on"),
+            Some(" ON "),
+            Some("1"),
+            Some("true"),
+            Some("Yes"),
+        ] {
+            assert_eq!(official_writes(on), Ok(true), "{on:?}");
+        }
+        for bad in ["enabled", "y", "2"] {
+            assert!(official_writes(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    fn apply_args(extra: Value) -> JsonObject {
+        let mut arguments = extra.as_object().cloned().unwrap();
+        arguments.insert(
+            "apply_acknowledgement".to_owned(),
+            json!("APPLY_LIVE_META_ADS_CHANGES"),
+        );
+        arguments
+    }
+
+    fn removal_args(extra: Value) -> JsonObject {
+        let mut arguments = apply_args(extra);
+        arguments.insert(
+            "removal_acknowledgement".to_owned(),
+            json!("CONFIRM_META_ADS_REMOVALS"),
+        );
+        arguments
+    }
+
+    #[tokio::test]
+    async fn writes_are_hidden_and_refused_without_network_by_default() {
+        let fake = FakeOfficial::start().await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        // Calls first: nothing may touch the network, not even a handshake.
+        for name in WRITE_ALLOWLIST {
+            let result = bridge
+                .call(
+                    name,
+                    Some(removal_args(json!({}))),
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(
+                error_code(&result).as_deref(),
+                Some("OFFICIAL_WRITES_DISABLED"),
+                "{name}"
+            );
+        }
+        assert!(fake.seen().is_empty(), "{:?}", fake.seen());
+
+        let names = bridge
+            .tools()
+            .await
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect::<Vec<_>>();
+        let mut expected = FAKE_ALLOWED.map(str::to_owned).to_vec();
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(fake.rpc_count("tools/call"), 0);
+    }
+
+    #[tokio::test]
+    async fn writes_on_lists_writes_with_local_annotations_and_acknowledgement_schema() {
+        let fake = FakeOfficial::start().await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let tools = bridge.tools().await;
+        let mut names = tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect::<Vec<_>>();
+        let mut expected = FAKE_ALLOWED
+            .into_iter()
+            .chain(WRITE_ALLOWLIST)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        expected.sort();
+        names.sort();
+        assert_eq!(names, expected);
+
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            let annotations = tool.annotations.as_ref().expect("annotations");
+            assert_eq!(
+                annotations.title.as_deref(),
+                Some(format!("Fake {name}").as_str())
+            );
+            assert_eq!(annotations.open_world_hint, Some(true), "{name}");
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            if is_read_allowlisted(name) {
+                assert_eq!(annotations.read_only_hint, Some(true), "{name}");
+                assert_eq!(annotations.destructive_hint, None, "{name}");
+                assert_eq!(annotations.idempotent_hint, None, "{name}");
+                assert!(
+                    schema
+                        .pointer("/properties/apply_acknowledgement")
+                        .is_none()
+                );
+                continue;
+            }
+            assert_eq!(annotations.read_only_hint, Some(false), "{name}");
+            assert_eq!(
+                annotations.destructive_hint,
+                Some(DESTRUCTIVE_WRITES.contains(&name)),
+                "{name}"
+            );
+            assert_eq!(annotations.idempotent_hint, Some(false), "{name}");
+            assert_eq!(
+                schema.pointer("/properties/apply_acknowledgement/pattern"),
+                Some(&json!("^APPLY_LIVE_META_ADS_CHANGES$")),
+                "{name}"
+            );
+            let required = schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("pixel_id")), "{name}");
+            assert!(required.contains(&json!("apply_acknowledgement")), "{name}");
+            let removal = REMOVAL_WRITES.contains(&name);
+            assert_eq!(
+                schema
+                    .pointer("/properties/removal_acknowledgement/pattern")
+                    .is_some(),
+                removal,
+                "{name}"
+            );
+            assert_eq!(
+                required.contains(&json!("removal_acknowledgement")),
+                removal,
+                "{name}"
+            );
+            assert!(
+                tool.description
+                    .as_deref()
+                    .is_some_and(|text| text.contains("never retried")),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_on_forward_once_without_the_acknowledgement_arguments() {
+        let fake = FakeOfficial::start().await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let created = bridge
+            .call(
+                "ads_pixel_event_create",
+                Some(apply_args(
+                    json!({ "pixel_id": "123", "event_name": "Lead" }),
+                )),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_ne!(created.is_error, Some(true), "{created:?}");
+        assert_eq!(
+            created
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.get("echo_arguments")),
+            Some(&json!({ "pixel_id": "123", "event_name": "Lead" }))
+        );
+
+        let deleted = bridge
+            .call(
+                "ads_pixel_event_delete",
+                Some(removal_args(json!({ "pixel_id": "123" }))),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_ne!(deleted.is_error, Some(true), "{deleted:?}");
+        assert_eq!(
+            deleted
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.get("echo_arguments")),
+            Some(&json!({ "pixel_id": "123" }))
+        );
+
+        assert_eq!(fake.rpc_count("tools/call"), 2);
+        for request in fake.seen() {
+            let body = request.body.to_string();
+            assert!(!body.contains("APPLY_LIVE_META_ADS_CHANGES"), "{body}");
+            assert!(!body.contains("CONFIRM_META_ADS_REMOVALS"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_without_valid_acknowledgement_is_refused_without_network() {
+        let fake = FakeOfficial::start().await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let mut wrong_apply = apply_args(json!({ "pixel_id": "1" }));
+        wrong_apply.insert("apply_acknowledgement".to_owned(), json!("yes"));
+        let mut numeric_apply = apply_args(json!({ "pixel_id": "1" }));
+        numeric_apply.insert("apply_acknowledgement".to_owned(), json!(1));
+        let mut wrong_removal = removal_args(json!({ "pixel_id": "1" }));
+        wrong_removal.insert("removal_acknowledgement".to_owned(), json!("confirm"));
+        let mut numeric_removal = removal_args(json!({ "pixel_id": "1" }));
+        numeric_removal.insert("removal_acknowledgement".to_owned(), json!(true));
+        let missing_apply = json!({ "pixel_id": "1" }).as_object().cloned().unwrap();
+
+        for (name, arguments) in [
+            ("ads_boost_ig_post", None),
+            ("ads_boost_ig_post", Some(missing_apply.clone())),
+            ("ads_pixel_event_update", Some(wrong_apply)),
+            ("ads_pixel_parameter_create", Some(numeric_apply)),
+            // Removals also need CONFIRM_META_ADS_REMOVALS.
+            (
+                "ads_catalog_delete_video_template",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+            ),
+            ("ads_pixel_parameter_delete", Some(wrong_removal)),
+            ("ads_pixel_event_delete", Some(numeric_removal)),
+            // A wrong removal phrase is refused even where it is optional.
+            ("ads_pixel_event_create", {
+                let mut arguments = apply_args(json!({}));
+                arguments.insert("removal_acknowledgement".to_owned(), json!("nope"));
+                Some(arguments)
+            }),
+        ] {
+            let result = bridge.call(name, arguments, CancellationToken::new()).await;
+            assert_eq!(
+                error_code(&result).as_deref(),
+                Some("INVALID_INPUT"),
+                "{name}"
+            );
+        }
+        assert!(fake.seen().is_empty(), "{:?}", fake.seen());
+    }
+
+    #[tokio::test]
+    async fn write_transport_failure_is_outcome_unknown_and_never_resent() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Hangup; 3]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let result = bridge
+            .call(
+                "ads_pixel_event_create",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_OUTCOME_UNKNOWN")
+        );
+        let error = result
+            .structured_content
+            .as_ref()
+            .and_then(|body| body.get("error"))
+            .unwrap();
+        assert_eq!(error["retryable"], json!(false));
+        assert!(
+            error["action"]
+                .as_str()
+                .is_some_and(|action| action.contains("reconcile"))
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1, "a write is never resent");
+        assert_eq!(fake.rpc_count("initialize"), 1, "no reconnect to resend");
+        assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_in_flight_is_outcome_unknown_without_resend() {
+        let fake = FakeOfficial::with_plan([CallAnswer::Delay(Duration::from_secs(5))]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+        assert!(!bridge.tools().await.is_empty());
+
+        let ct = CancellationToken::new();
+        let cancel_handle = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_handle.cancel();
+        });
+        let result = bridge
+            .call(
+                "ads_experiment_lift_create_test",
+                Some(apply_args(json!({}))),
+                ct,
+            )
+            .await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_OUTCOME_UNKNOWN")
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+    }
+
+    #[tokio::test]
+    async fn json_rpc_rejection_of_a_write_is_reported_once() {
+        let fake = FakeOfficial::with_plan([CallAnswer::RpcError(-32602)]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let result = bridge
+            .call(
+                "ads_pixel_parameter_update",
+                Some(apply_args(json!({}))),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(error_code(&result).as_deref(), Some("OFFICIAL_MCP_ERROR"));
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+    }
+
+    #[tokio::test]
+    async fn never_forwarded_tools_are_never_listed_nor_called_in_any_mode() {
+        for writes in [false, true] {
+            let fake = FakeOfficial::start().await;
+            let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(writes);
+
+            let names = bridge
+                .tools()
+                .await
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>();
+            assert!(!names.is_empty());
+            for name in NEVER_FORWARD {
+                assert!(!names.iter().any(|listed| listed == name), "{name}");
+                assert!(!bridge.exposes(name), "{name}");
+                let result = bridge
+                    .call(
+                        name,
+                        Some(removal_args(json!({}))),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert_eq!(
+                    error_code(&result).as_deref(),
+                    Some("TOOL_NOT_ALLOWED"),
+                    "{name} writes={writes}"
+                );
+            }
+            assert_eq!(fake.rpc_count("tools/call"), 0, "writes={writes}");
         }
     }
 }
