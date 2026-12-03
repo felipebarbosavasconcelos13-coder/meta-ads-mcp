@@ -104,8 +104,9 @@ Claude Code can use the included [`.mcp.json`](.mcp.json). For Codex, use the
 Keep write approvals enabled in your MCP client. Review mutation plans before applying them;
 deletes require an explicit acknowledgement. The server never automatically retries a write.
 
-Local uploads are off by default. Set `META_MEDIA_ROOT` to a folder you control to enable them.
-See [security guidance](SECURITY.md) for details.
+Local file uploads are off by default. Set `META_MEDIA_ROOT` to a folder you control to enable
+them; public HTTPS URL uploads for ad images and videos work without `META_MEDIA_ROOT`.
+See [setup](docs/SETUP.md#media-uploads) and [security guidance](SECURITY.md) for details.
 
 Coming from the Python version? Some tool names, inputs, and results have changed.
 Read the [migration guide](docs/MIGRATION.md) before switching.

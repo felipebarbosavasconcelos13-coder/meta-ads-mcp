@@ -633,7 +633,7 @@ impl MetaAdsServer {
 
     #[tool(
         name = "upload_ad_image_asset",
-        description = "Upload or cross-account-copy one JPEG/PNG ad image; local paths are confined to META_MEDIA_ROOT.",
+        description = "Upload a local JPEG/PNG from META_MEDIA_ROOT, fetch one from a public HTTPS URL, or copy an image across accounts.",
         annotations(
             title = "Upload Meta ad image",
             read_only_hint = false,

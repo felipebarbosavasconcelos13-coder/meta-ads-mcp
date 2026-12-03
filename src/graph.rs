@@ -785,6 +785,58 @@ impl GraphClient {
         })
     }
 
+    /// Upload one already-validated in-memory media buffer to a Graph mutation.
+    ///
+    /// Keeps remote-fetched images off disk while applying the same endpoint,
+    /// part-name, filename, MIME, size, and one-shot boundaries as local files.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn post_multipart_bytes_json(
+        &self,
+        endpoint: &str,
+        field_name: &'static str,
+        bytes: Vec<u8>,
+        file_name: String,
+        mime_type: &'static str,
+        text_fields: Vec<(String, String)>,
+    ) -> Result<Value, GraphError> {
+        let credential = self.ensure_mutation_input(endpoint)?;
+        if !matches!(field_name, "filename" | "source")
+            || bytes.is_empty()
+            || bytes.len() as u64 > MAX_UPLOAD_FILE_BYTES
+            || !valid_upload_file_name(&file_name)
+            || !valid_upload_mime_type(mime_type)
+            || !valid_upload_text_fields(&text_fields)
+        {
+            return Err(GraphError::InvalidQuery);
+        }
+        let part = Part::bytes(bytes)
+            .file_name(file_name)
+            .mime_str(mime_type)
+            .map_err(|_| GraphError::InvalidQuery)?;
+        let mut form = Form::new().part(field_name, part);
+        for (key, value) in text_fields {
+            form = form.text(key, value);
+        }
+        let url = format!("{}/{}", self.api_base, endpoint.trim_matches('/'));
+
+        tokio::time::timeout(TOTAL_UPLOAD_TIMEOUT, async {
+            let response = self
+                .request(Method::POST, url, &credential)
+                .multipart(form)
+                .timeout(TOTAL_UPLOAD_TIMEOUT)
+                .send()
+                .await
+                .map_err(|error| public_transport_error(&error))?;
+            self.parse_mutation_response(response, &credential).await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(GraphError::Transport {
+                message: "Meta upload timed out".to_owned(),
+            })
+        })
+    }
+
     /// Send an uncredentialed media GET through the shared CDN pool.
     ///
     /// The caller must validate the HTTPS URL and bound the streamed body.
@@ -2177,6 +2229,100 @@ mod tests {
             request
                 .windows(file_bytes.len())
                 .any(|part| part == file_bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn uploads_one_bounded_in_memory_multipart_buffer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"hash\":\"asset\"}",
+                )
+                .await
+                .unwrap();
+            request
+        });
+
+        let graph = GraphClient::new(&MetaConfig::for_test(
+            format!("http://{address}"),
+            Some("test-access-token-1234567890"),
+        ))
+        .unwrap();
+
+        assert!(matches!(
+            graph
+                .post_multipart_bytes_json(
+                    "act_123/adimages",
+                    "filename",
+                    Vec::new(),
+                    "upload.png".to_owned(),
+                    "image/png",
+                    Vec::new(),
+                )
+                .await,
+            Err(GraphError::InvalidQuery)
+        ));
+        assert!(matches!(
+            graph
+                .post_multipart_bytes_json(
+                    "act_123/adimages",
+                    "other",
+                    vec![1, 2, 3],
+                    "upload.png".to_owned(),
+                    "image/png",
+                    Vec::new(),
+                )
+                .await,
+            Err(GraphError::InvalidQuery)
+        ));
+        assert!(matches!(
+            graph
+                .post_multipart_bytes_json(
+                    "act_123/adimages",
+                    "filename",
+                    vec![1, 2, 3],
+                    "upload.png".to_owned(),
+                    "image/svg+xml",
+                    Vec::new(),
+                )
+                .await,
+            Err(GraphError::InvalidQuery)
+        ));
+
+        let image_bytes = b"\x89PNG\r\n\x1a\nremote-image-bytes".to_vec();
+        let payload = graph
+            .post_multipart_bytes_json(
+                "act_123/adimages",
+                "filename",
+                image_bytes.clone(),
+                "upload.png".to_owned(),
+                "image/png",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(payload, json!({ "hash": "asset" }));
+        let request = server.await.unwrap();
+        let rendered = String::from_utf8_lossy(&request);
+        assert!(rendered.starts_with("POST /act_123/adimages HTTP/1.1\r\n"));
+        assert!(
+            rendered
+                .to_ascii_lowercase()
+                .contains("content-type: multipart/form-data; boundary=")
+        );
+        assert!(rendered.contains("name=\"filename\""));
+        assert!(rendered.contains("filename=\"upload.png\""));
+        assert!(rendered.contains("Content-Type: image/png"));
+        assert!(
+            request
+                .windows(image_bytes.len())
+                .any(|part| part == image_bytes.as_slice())
         );
     }
 
