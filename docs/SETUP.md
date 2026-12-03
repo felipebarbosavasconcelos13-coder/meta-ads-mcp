@@ -231,6 +231,36 @@ creatives. WhatsApp Business account administration fields stay out of scope.
 Video creatives need exactly one thumbnail: `thumbnail_url` (HTTPS) or `thumbnail_image_hash` (a
 hash from `list_ad_images`).
 
+## Existing posts, partnership, placement, and multi-media creatives
+
+More `create_ad_creative` kinds (Graph v27):
+
+- **`existing_post`:** a Page post (`object_story_id=<page>_<post>`). Optional `instagram_user_id`
+  also runs it on Instagram, and an optional `call_to_action` (messaging buttons and `NO_BUTTON` need
+  no link; `CALL_NOW` uses `phone_number`; other buttons need `link_url`). If the ad set mixes
+  Facebook and Instagram messaging placements, Meta may ask for a multi-destination spec.
+- **`instagram_media`:** an Instagram post, reel, or active story (`source_instagram_media_id`), with
+  optional `page_id` (sent as `object_id`), `instagram_user_id`, the same `call_to_action` rules,
+  and `partnership` for creator content: `sponsor_page_id`, `sponsor_instagram_user_id` and
+  `identity_display` (`BOTH`, `FIRST_ONLY`, `AUTOMATIC`). Partnership needs `page_id`.
+- **`partnership_ad_code`:** a partnership ad from the code a creator shares in Instagram:
+  `page_id`, `ad_code` and `partnership`. The code is sent only as Meta's
+  `branded_content.instagram_boost_post_access_token`; that exact key, under `branded_content`, is
+  the only credential-shaped key accepted, and only on creatives (also in `build_mutation_plan`
+  for `ad_creative` and inline `ad` creatives). Previews redact it. A Meta access token is refused.
+- **`placement_customized`:** Placement Asset Customization. `media` holds 2 to 10 images or 2 to 10
+  videos; each asset lists its `placements` (`publisher_platforms` plus the positions of every
+  selected platform), for example a 1:1 video for `feed`/`stream` and a 9:16 video for
+  `story`/`reels`. At most one asset omits `placements` and covers every other placement. A placement
+  can belong to only one asset. Buttons are type-only (no messaging or call buttons). Meta no longer
+  supports this with existing posts through the API.
+- **`multi_media`:** Meta's multi-media ads (`media_sourcing_spec`): 2 to 10 distinct images and
+  videos, the first being the primary media. Each item can exclude placements per platform
+  (`placement_customizations`) and set its own `destination_url`; global `primary_texts`,
+  `headlines` and `descriptions` are tested across them. A video first needs `call_to_action`.
+
+Validate each of these kinds with `build_mutation_plan` (validate_only) before its first live use.
+
 ## Engagement and website audience sets
 
 `ensure_audience_set` brings an ad account to a declared set of rule-based audiences and is safe to

@@ -150,6 +150,37 @@ pub(crate) fn credential_key(key: &str) -> bool {
         || normalized.ends_with("_token")
 }
 
+/// Parent object of the only credential-shaped key accepted anywhere: Meta v27
+/// ("Boost Existing Instagram Media as Partnership Ads") sends a creator's
+/// partnership ad code as `branded_content.instagram_boost_post_access_token`
+/// on an ad creative.
+pub(crate) const PARTNERSHIP_AD_CODE_PARENT: &str = "branded_content";
+/// Meta's exact v27 name for the partnership ad code inside `branded_content`.
+pub(crate) const PARTNERSHIP_AD_CODE_KEY: &str = "instagram_boost_post_access_token";
+const MAX_PARTNERSHIP_AD_CODE_CHARS: usize = 128;
+
+/// True only for the exact partnership ad-code key directly under the exact
+/// `branded_content` parent. Callers apply it only to ad-creative payloads;
+/// every other credential key, and this key anywhere else, stays blocked.
+pub(crate) fn partnership_ad_code_field(parent: Option<&str>, key: &str) -> bool {
+    parent == Some(PARTNERSHIP_AD_CODE_PARENT) && key == PARTNERSHIP_AD_CODE_KEY
+}
+
+/// Normalize a creator's partnership ad code: a short opaque code, never an
+/// access token, URL, or credential assignment.
+pub(crate) fn partnership_ad_code(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    let looks_like_access_token = code.len() >= 32 && code.starts_with("EAA");
+    (!code.is_empty()
+        && code.chars().count() <= MAX_PARTNERSHIP_AD_CODE_CHARS
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && !looks_like_access_token
+        && !credential_value(code))
+    .then(|| code.to_owned())
+}
+
 pub(crate) fn credential_value(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if (lower.starts_with('{') || lower.starts_with('['))
@@ -261,5 +292,54 @@ mod tests {
         }))
         .unwrap();
         assert!(encode_nonempty_object(&opaque_id, "rule").is_ok());
+
+        // The partnership ad-code exception is never applied to generic objects.
+        let ad_code = serde_json::from_value(json!({
+            "branded_content": {"instagram_boost_post_access_token": "123456"}
+        }))
+        .unwrap();
+        assert!(encode_nonempty_object(&ad_code, "rule").is_err());
+    }
+
+    #[test]
+    fn partnership_ad_code_exception_is_exact_and_nominal() {
+        use super::{credential_key, partnership_ad_code, partnership_ad_code_field};
+
+        assert!(credential_key("instagram_boost_post_access_token"));
+        assert!(partnership_ad_code_field(
+            Some("branded_content"),
+            "instagram_boost_post_access_token"
+        ));
+        for (parent, key) in [
+            (None, "instagram_boost_post_access_token"),
+            (
+                Some("object_story_spec"),
+                "instagram_boost_post_access_token",
+            ),
+            (Some("branded_content"), "access_token"),
+            (Some("branded_content"), "Instagram_Boost_Post_Access_Token"),
+            (Some("branded_content"), "instagram-boost-post-access-token"),
+            (Some("branded_content"), "partnership_ad_access_token"),
+            (Some("Branded_Content"), "instagram_boost_post_access_token"),
+        ] {
+            assert!(!partnership_ad_code_field(parent, key), "{parent:?}.{key}");
+        }
+
+        assert_eq!(
+            partnership_ad_code(" 17841400000000000 ").as_deref(),
+            Some("17841400000000000")
+        );
+        assert_eq!(partnership_ad_code("AbC-12_x").as_deref(), Some("AbC-12_x"));
+        for refused in [
+            "",
+            "   ",
+            "has space",
+            "token=abc",
+            "https://example.test/code",
+            &format!("EAA{}", "x".repeat(40)),
+            &"1".repeat(129),
+        ] {
+            assert!(partnership_ad_code(refused).is_none(), "{refused}");
+        }
     }
 }

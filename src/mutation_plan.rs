@@ -14,7 +14,10 @@ use serde_json::{Map, Value};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    bounded_json::{credential_key, credential_value, request_control_key},
+    bounded_json::{
+        credential_key, credential_value, partnership_ad_code, partnership_ad_code_field,
+        request_control_key,
+    },
     error::{GraphError, PublicError, ToolResponse},
     graph::GraphClient,
     meta_ids::{ad_account, numeric_owned},
@@ -772,7 +775,13 @@ fn prepare_write(
     {
         return Err(invalid("status must be a string Graph enum value"));
     }
-    validate_dynamic_fields(&fields)?;
+    // Only ad-creative payloads (a creative, or an ad's inline creative) may carry
+    // Meta's partnership ad code under `branded_content`.
+    let creative_payload = matches!(
+        resource_type,
+        MutationResourceType::AdCreative | MutationResourceType::Ad
+    );
+    validate_dynamic_fields(&fields, creative_payload)?;
     validate_resource_fields(resource_type, action, &fields)?;
 
     if action == MutationActionKind::Create
@@ -805,7 +814,7 @@ fn prepare_write(
     }
 
     // Revalidate the server-injected PAUSED node and all final sizing limits.
-    validate_dynamic_fields(&fields)?;
+    validate_dynamic_fields(&fields, creative_payload)?;
     let account = ad_account(&account_id)
         .ok_or_else(|| invalid("ad_account_id must be a numeric Meta account ID"))?;
     let endpoint = match action {
@@ -997,7 +1006,10 @@ fn validate_reach_frequency_action(fields: &Map<String, Value>) -> Result<(), Pu
     Ok(())
 }
 
-fn validate_dynamic_fields(fields: &Map<String, Value>) -> Result<(), PublicError> {
+fn validate_dynamic_fields(
+    fields: &Map<String, Value>,
+    creative_payload: bool,
+) -> Result<(), PublicError> {
     if fields.len() > MAX_FORM_PAIRS {
         return Err(invalid("fields exceeds the 64-pair request limit"));
     }
@@ -1007,13 +1019,24 @@ fn validate_dynamic_fields(fields: &Map<String, Value>) -> Result<(), PublicErro
         return Err(invalid("fields exceeds the 64 KiB serialized limit"));
     }
     let mut nodes = 1_usize;
-    validate_object(fields, 0, &mut nodes)
+    let context = FieldContext {
+        parent: None,
+        creative_payload,
+    };
+    validate_object(fields, 0, &mut nodes, context)
+}
+
+#[derive(Clone, Copy)]
+struct FieldContext<'a> {
+    parent: Option<&'a str>,
+    creative_payload: bool,
 }
 
 fn validate_object(
     object: &Map<String, Value>,
     depth: usize,
     nodes: &mut usize,
+    context: FieldContext<'_>,
 ) -> Result<(), PublicError> {
     if depth > MAX_JSON_DEPTH || object.len() > MAX_OBJECT_KEYS {
         return Err(invalid("fields exceeds the JSON depth or object-key limit"));
@@ -1038,29 +1061,54 @@ fn validate_object(
                 "execution_options is server-owned and cannot be supplied",
             ));
         }
-        if credential_key(key) || whatsapp_business_key(key) {
+        let partnership_ad_code_key =
+            context.creative_payload && partnership_ad_code_field(context.parent, key);
+        if partnership_ad_code_key
+            && !value
+                .as_str()
+                .is_some_and(|code| partnership_ad_code(code).is_some())
+        {
+            return Err(invalid(
+                "branded_content.instagram_boost_post_access_token must be a partnership ad code",
+            ));
+        }
+        if (credential_key(key) && !partnership_ad_code_key) || whatsapp_business_key(key) {
             return Err(invalid(
                 "credentials and WhatsApp Business account fields are not accepted",
             ));
         }
-        validate_value(value, depth + 1, nodes)?;
+        let child = FieldContext {
+            parent: Some(key),
+            creative_payload: context.creative_payload,
+        };
+        validate_value(value, depth + 1, nodes, child)?;
     }
     Ok(())
 }
 
-fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), PublicError> {
+fn validate_value(
+    value: &Value,
+    depth: usize,
+    nodes: &mut usize,
+    context: FieldContext<'_>,
+) -> Result<(), PublicError> {
     *nodes = nodes.saturating_add(1);
     if *nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH {
         return Err(invalid("fields exceeds the 8-depth or 1,024-node limit"));
     }
     match value {
-        Value::Object(object) => validate_object(object, depth, nodes),
+        Value::Object(object) => validate_object(object, depth, nodes, context),
         Value::Array(items) => {
             if items.len() > MAX_ARRAY_ITEMS {
                 return Err(invalid("a fields array exceeds 256 items"));
             }
             for item in items {
-                validate_value(item, depth + 1, nodes)?;
+                // Array items have no named parent, so the ad-code exception never applies.
+                let item_context = FieldContext {
+                    parent: None,
+                    creative_payload: context.creative_payload,
+                };
+                validate_value(item, depth + 1, nodes, item_context)?;
             }
             Ok(())
         }
@@ -1967,6 +2015,84 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn partnership_ad_code_is_accepted_only_in_creative_branded_content() {
+        let creative = json!({
+            "name": "Partnership ad code",
+            "object_id": "1",
+            "branded_content": {
+                "instagram_boost_post_access_token": "17841400000000000",
+                "ad_format": 1
+            },
+            "instagram_branded_content": {"sponsor_id": "2"}
+        });
+        let plan = prepare_plan(create(MutationResourceType::AdCreative, creative)).unwrap();
+        assert!(
+            plan.request
+                .form
+                .iter()
+                .any(|(key, value)| key == "branded_content"
+                    && value
+                        .contains("\"instagram_boost_post_access_token\":\"17841400000000000\""))
+        );
+        let preview = serde_json::to_string(&plan.summary).unwrap();
+        assert!(!preview.contains("17841400000000000"));
+
+        let inline_ad = json!({
+            "name": "Partnership ad",
+            "adset_id": "3",
+            "creative": {
+                "object_id": "1",
+                "branded_content": {"instagram_boost_post_access_token": "AbC-12_x"}
+            }
+        });
+        assert!(prepare_plan(create(MutationResourceType::Ad, inline_ad)).is_ok());
+
+        for (resource_type, fields) in [
+            (
+                MutationResourceType::Campaign,
+                json!({"branded_content": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"instagram_boost_post_access_token": "123"}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"object_story_spec": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": [{"instagram_boost_post_access_token": "123"}]}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": format!("EAA{}", "x".repeat(40))}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": "token=abc"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": 123}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": "{\"instagram_boost_post_access_token\":\"123\"}"}),
+            ),
+        ] {
+            assert!(
+                prepare_plan(create(resource_type, fields.clone())).is_err(),
+                "{fields}"
+            );
+        }
     }
 
     #[test]
