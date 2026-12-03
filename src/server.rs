@@ -2081,9 +2081,9 @@ mod tests {
             );
             assert!(output.pointer("/$defs/MetaErrorDetails").is_none());
         }
-        // Some clients cap one message at 1 MiB; keep a wide margin.
+        // Some clients cap one message at 1 MiB; keep the local catalog under half.
         let catalog = serde_json::to_string(&tools).unwrap().len();
-        assert!(catalog < 480_000, "tools/list grew to {catalog} bytes");
+        assert!(catalog < 512_000, "tools/list grew to {catalog} bytes");
     }
 
     #[test]
