@@ -96,8 +96,8 @@ to a comma-separated list of groups:
 
 | Group | Tools |
 | --- | --- |
-| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans |
-| `insights` | Insights, async report jobs, reports, custom derived metrics |
+| `core` (always on) | Accounts, campaigns, ad sets, ads, creatives, one-step Instagram post boosting, media, Pages, targeting search, comments, extensions, labels, budget schedules, mutation plans, opportunity score, delivery issues |
+| `insights` | Insights, async report jobs, reports, custom derived metrics, performance trend |
 | `audiences` | Custom, lookalike, engagement and website audiences |
 | `catalogs` | Catalogs, products, feeds, item batches, marketplace signals |
 | `measurement` | Conversions API, datasets, custom conversions |
@@ -105,16 +105,70 @@ to a comma-separated list of groups:
 | `business` | Business assets, partnership permissions, Threads and Page-backed Instagram accounts |
 | `automation` | Ad rules, studies, value rules |
 | `planning` | Reach and frequency predictions, Ad Library search |
-| `official` | Read-only tools bridged from Meta's official MCP (see below) |
+| `official` | Tools bridged from Meta's official MCP (see below) |
 
 For example, `META_ADS_TOOLSETS=insights,audiences`. Unset, empty or `all` keeps every tool, and
 an unknown name stops the server at startup. Tools outside the selection are neither listed nor
 callable. A list without `official` turns the official MCP bridge off.
 
+### Tool usage log
+
+To find groups you never use, the server appends one line per tool call to a local JSONL file:
+`{"day":"2026-12-03","tool":"list_campaigns","toolset":"core","ok":true}`. Only the UTC day, the
+tool name, its group and whether the call succeeded are written: never arguments, ids, accounts,
+tokens or error text, and nothing is sent anywhere. Unknown tool names are not recorded.
+
+| `META_ADS_USAGE_LOG` | Effect |
+| --- | --- |
+| unset | Windows: `%LOCALAPPDATA%\armavita-meta-ads-mcp\usage.jsonl`; Linux: `$XDG_STATE_HOME/armavita-meta-ads-mcp/usage.jsonl` or `$HOME/.local/state/armavita-meta-ads-mcp/usage.jsonl` |
+| `off`, `0`, `false`, `no` | Nothing is recorded |
+| an absolute file path | That file (a relative path disables the log with a startup warning) |
+
+Several server processes can share the file. Writing stops once it reaches about 20 MiB (delete it
+to start over); the limit is approximate, since processes do not lock the file and each one checks
+the size just before its own write, so it can be exceeded by a few lines. Only a regular file is
+used: a FIFO, device or directory at that path is refused. Lines are written by one background
+thread per process; if that thread falls behind by about a thousand calls, new lines are dropped.
+A write failure never affects the tool call. To summarize it:
+
+```sh
+armavita-meta-ads-mcp --usage-report            # last 30 days
+armavita-meta-ads-mcp --usage-report --days 90
+```
+
+The report covers the last N UTC days up to today (lines with an invalid or future date are
+ignored) and shows total calls, calls and tools used per group, the most used tools, the groups
+with no use, and a suggested `META_ADS_TOOLSETS` with only the used groups (plus `core`). Calls to
+tools this version no longer has are summed as "unknown or retired tools" without their names.
+When the file has reached the size limit, the report says so and makes no `META_ADS_TOOLSETS`
+suggestion, since later calls were not recorded. It reads at most the first 25 MiB.
+
+## Native diagnostics
+
+Three read-only tools use the public Graph API v27.0 directly, so they work without the official
+MCP bridge:
+
+- `read_opportunity_score` (`core`): the account's real-time opportunity score
+  (`act_<id>?fields=opportunity_score`). With `include_history`, `from_date`/`to_date` or
+  `include_reasons`, it also reads `/opportunity_score_history`: daily snapshots for up to 45 days,
+  optionally with the per-campaign changes behind each move. History lags up to two days, so
+  `to_date` must be before today (default: two days ago, UTC). The recommendations themselves come
+  from `list_recommendations`.
+- `list_delivery_issues` (`core`): scans campaigns, ad sets and ads (deleted and archived skipped,
+  at most `max_pages` pages per level) and returns only objects with `issues_info` entries,
+  `ad_review_feedback` reasons, or status `DISAPPROVED`/`WITH_ISSUES`.
+- `read_performance_trend` (`insights`): one Insights request with `time_increment` 1 or 7 that
+  compares the current window with the previous one of equal length (default 7 days ending
+  yesterday, UTC). It returns the series, window totals and percent change for spend,
+  impressions, clicks, ctr, cpc, cpm and chosen action types (`actions:<type>`,
+  `cost_per_action:<type>`). Ratios are recomputed from summed totals; days without delivery are
+  absent from the series and count as zero.
+
 ## Official Meta MCP bridge
 
 The server also exposes read-only tools from Meta's official Ads MCP
-(`https://mcp.facebook.com/ads`) that have no native equivalent here. Only these 24 are bridged:
+(`https://mcp.facebook.com/ads`) that have no native equivalent here. These 24 are bridged, plus
+10 write tools when writes are on (see **Writes** below):
 
 | Area | Tools |
 | --- | --- |
@@ -142,22 +196,120 @@ The server also exposes read-only tools from Meta's official Ads MCP
   - `OFFICIAL_MCP_ERROR`: the official server rejected the call (JSON-RPC code included);
   - `OFFICIAL_MCP_UNAVAILABLE`, `OFFICIAL_MCP_TIMEOUT`, `OFFICIAL_MCP_CANCELLED`;
   - `AUTH_REQUIRED`: no token, or the token was rejected.
-- **Writes:** none. Official write tools are not bridged.
+  - `OFFICIAL_WRITES_DISABLED`: an official write was called while writes are off;
+  - `OFFICIAL_MCP_OUTCOME_UNKNOWN`: the connection failed (or the call was cancelled) after a
+    write was sent. Meta may or may not have applied it; read the current state and reconcile
+    before trying again.
+- **Writes:** off by default. `META_ADS_OFFICIAL_WRITES=on` (also `1`, `true` or `yes`; any
+  other value except `off`, `0`, `false` or `no` stops the server at startup) adds 10 tools:
+
+  | Kind | Tools |
+  | --- | --- |
+  | Additive (`destructiveHint=false`) | `ads_experiment_lift_create_test`, `ads_boost_ig_post`, `ads_pixel_event_create`, `ads_pixel_parameter_create`, `ads_catalog_create_video_template` |
+  | Destructive (`destructiveHint=true`) | `ads_pixel_event_update`, `ads_pixel_event_delete`, `ads_pixel_parameter_update`, `ads_pixel_parameter_delete`, `ads_catalog_delete_video_template` |
+
+  - **Confirmation:** like local writes, every call needs `apply_acknowledgement` set to
+    `APPLY_LIVE_META_ADS_CHANGES`, and the three deletions also need `removal_acknowledgement`
+    set to `CONFIRM_META_ADS_REMOVALS`, passed only after the operator approved that exact call.
+    The bridge adds both to the listed input schema, checks them before any network access and
+    strips them before forwarding, so Meta never receives them.
+  - **Annotations:** the bridge replaces Meta's hints: writes are `readOnlyHint=false` and
+    `idempotentHint=false`, with `destructiveHint` as in the table; reads are `readOnlyHint=true`.
+  - **One-shot:** writes are never retried, not even on a fresh session. Reads still retry once
+    after a dropped connection.
+- **Never bridged:** `ads_log_ui_interaction`, `ads_get_ad_preview_screenshot`,
+  `ads_creative_upload_local_image`, `ads_finalize_local_ad_image_upload`,
+  `ads_delete_local_ad_image` and `offer_report` only work inside Meta's app; they are never
+  listed or forwarded, whatever the settings.
 
 ## Media uploads
 
 Set `META_MEDIA_ROOT` to an existing absolute directory you control. Pass tool paths relative to
-that folder. Uploads stay disabled if this setting is absent.
+that folder. Local file uploads stay disabled if this setting is absent; public `https_url`
+uploads and cross-account image copies work without `META_MEDIA_ROOT`.
 
-- JPEG/PNG images: up to 15 MiB.
-- MP4/MOV videos: up to 512 MiB.
-- Larger videos: use a public HTTPS `file_url` without credentials, which Meta downloads.
+- JPEG/PNG images: local files up to 15 MiB (`kind: "local_file"`), cross-account copies
+  (`kind: "existing_account_image"`), or public HTTPS URLs (`kind: "https_url"`). Because Meta's
+  `POST /act_<id>/adimages` does not natively fetch external URLs, the server downloads the image
+  in memory (never written to disk) with strict limits: HTTPS only (no downgrade redirects to HTTP),
+  no embedded credentials, DNS/SSRF blocking for private, loopback, and link-local hosts, bounded
+  timeouts, 15 MiB cap, and matching `image/jpeg` or `image/png` `Content-Type` plus magic bytes.
+  Meta access tokens are never sent to the origin URL.
+- MP4/MOV videos: local files up to 512 MiB (`kind: "local_file"`), or public HTTPS URLs
+  (`kind: "https_url"`), which pass `file_url` natively to `POST /act_<id>/advideos` so Meta
+  downloads the video directly without the server fetching it.
 - Lead form documents: PDF/JPEG/PNG up to 20 MiB.
 - Catalog feeds: UTF-8 CSV/TSV/XML/JSON up to 64 MiB.
 - Playable archives: ZIP up to 5 MiB.
 
 Use Page media uploads when an Instant Experience needs a photo or video ID. Account image hashes
 are different assets. Page uploads remain unpublished.
+
+## Messaging, call, and display-link creatives
+
+`create_ad_creative` (image, video, and carousel kinds) supports conversation and call buttons:
+
+- **Click to WhatsApp:** `call_to_action.button=WHATSAPP_MESSAGE` with
+  `link_url=https://api.whatsapp.com/send`. The server sends `value.app_destination=WHATSAPP`.
+- **Click to Instagram Direct:** `INSTAGRAM_MESSAGE` (`app_destination=INSTAGRAM_DIRECT`), link
+  `https://www.instagram.com`.
+- **Click to Messenger:** `MESSAGE_PAGE` (`app_destination=MESSENGER`, or `INSTAGRAM_DIRECT`), link
+  `https://fb.com/messenger_doc/`. Other buttons may set `app_destination` explicitly.
+- **Call:** `CALL_NOW` with `phone_number` in E.164 form (`+5511999999999`); it is sent as a
+  `tel:` link while `link_url` stays the business page.
+- **No button:** `NO_BUTTON`.
+
+Pair the creative with an ad set whose `destination_type` matches: `WHATSAPP`, `MESSENGER`,
+`INSTAGRAM_DIRECT`, one of the `MESSAGING_*` multi-destination values, or `PHONE_CALL`; use a
+`page` promoted object. Messaging and call buttons are not available on flexible-image or catalog
+creatives. WhatsApp Business account administration fields stay out of scope.
+
+`display_link` sets the link shown in the ad (`link_data.caption` for image and carousel,
+`call_to_action.value.link_caption` for video). Use a host with an optional path, such as
+`example.com/offer`, that reflects the real destination.
+
+Video creatives need exactly one thumbnail: `thumbnail_url` (HTTPS) or `thumbnail_image_hash` (a
+hash from `list_ad_images`).
+
+## Existing posts, partnership, placement, and multi-media creatives
+
+More `create_ad_creative` kinds (Graph v27):
+
+- **`existing_post`:** a Page post (`object_story_id=<page>_<post>`). Optional `instagram_user_id`
+  also runs it on Instagram, and an optional `call_to_action` (messaging buttons and `NO_BUTTON` need
+  no link; `CALL_NOW` uses `phone_number`; other buttons need `link_url`). If the ad set mixes
+  Facebook and Instagram messaging placements, Meta may ask for a multi-destination spec.
+- **`instagram_media`:** an Instagram post, reel, or active story (`source_instagram_media_id`), with
+  optional `page_id` (sent as `object_id`), `instagram_user_id`, the same `call_to_action` rules,
+  and `partnership` for creator content: `sponsor_page_id`, `sponsor_instagram_user_id` and
+  `identity_display` (`BOTH`, `FIRST_ONLY`, `AUTOMATIC`). Partnership needs `page_id`.
+- **`partnership_ad_code`:** a partnership ad from the code a creator shares in Instagram:
+  `page_id`, `ad_code` and `partnership`. The code is sent only as Meta's
+  `branded_content.instagram_boost_post_access_token`; that exact key is the only credential-shaped
+  key accepted, and only at its full path (also in `build_mutation_plan`: top-level
+  `branded_content` for `ad_creative`, `creative.branded_content` for an inline `ad` creative;
+  anywhere else, such as `object_story_spec.branded_content`, it is refused). Previews redact it.
+  A Meta (`EAA...`) or Instagram (`IGAA`, `IGQV`, `IGQW`) access token is refused.
+- **`placement_customized`:** Placement Asset Customization. `media` holds 2 to 10 images or 2 to 10
+  videos; each asset lists its `placements` (`publisher_platforms` plus the positions of every
+  selected platform), for example a 1:1 video for `feed`/`stream` and a 9:16 video for
+  `story`/`reels`. At most one asset omits `placements` and covers every other placement. A placement
+  can belong to only one asset. Buttons are type-only (no messaging or call buttons). Meta no longer
+  supports this with existing posts through the API.
+- **`multi_media`:** Meta's multi-media ads (`media_sourcing_spec`): 2 to 10 distinct images and
+  videos, the first being the primary media. Each item can exclude placements per platform
+  (`placement_customizations`) and set its own `destination_url`; global `primary_texts` and
+  `headlines` (at least one of each; the first of each is also the primary media's text and
+  headline) and `descriptions` are tested across them. Video thumbnails are sent with
+  `thumbnail_source=custom`. A video first needs `call_to_action`.
+
+Messaging buttons (`WHATSAPP_MESSAGE`, `MESSAGE_PAGE`, `INSTAGRAM_MESSAGE`, or any button with
+`app_destination`) inside `link_data`/`video_data` send only `{"app_destination": ...}` as the
+button value; the link stays in `link_data.link`. A video's `display_link` (sent as
+`value.link_caption`) cannot go with a messaging button: the call is refused, so remove
+`display_link` or use a non-messaging button.
+
+Validate each of these kinds with `build_mutation_plan` (validate_only) before its first live use.
 
 ## Engagement and website audience sets
 
@@ -180,6 +332,72 @@ the Purchase event 730 days.
 `audit_audiences` reports each audience's size and Meta status: too small to deliver (delivery
 status 300), still populating (operation status 441, usable meanwhile), too small to seed a
 lookalike (under 100 people), and groups that share the same rule.
+
+## Local targeting and ad scheduling
+
+`create_ad_set`, `update_ad_set` and `estimate_audience_size` accept these `geo_locations`, and
+need at least one of them. Look up the keys with `search_geo_locations`.
+
+- `countries`: up to 250 two-letter codes.
+- `regions`: up to 200 `{key}`.
+- `cities`: up to 250 `{key, radius, distance_unit}`. The radius is optional and goes with the
+  unit: 10-50 `mile` or 17-80 `kilometer`.
+- `zips`: up to 1,000 `{key}` such as `US:94304`.
+- `custom_locations`: up to 200 `{latitude, longitude, radius, distance_unit}`, with a radius of
+  0.63-50 miles or 1-80 km.
+
+Meta rejects overlapping locations, such as a country together with one of its regions. A radius
+on several locations can also fail (error subcode 1815946); one ad set per location avoids it.
+
+`adset_schedule` sets ad scheduling (dayparting). Each window is
+`{start_minute, end_minute, days, timezone_type}`:
+
+- minutes fall on hour boundaries from 0 to 1440, with the end after the start;
+- `days` runs from 0 (Sunday) to 6 (Saturday);
+- `timezone_type` is `USER` (Meta's default) or `ADVERTISER`;
+- windows must not overlap on the same day.
+
+It needs a lifetime budget with `end_time`: the server refuses a daily budget and sends
+`pacing_type=["day_parting"]`. On `update_ad_set`, an empty list turns scheduling off, which sends
+`pacing_type=["standard"]` and `adset_schedule=[]`.
+
+## Duplicating campaigns, ad sets and ads
+
+`duplicate_ad_object` (`core`) copies one object 1 to 20 times. Meta's `/copies` edge makes one
+copy per request, so the tool runs `clone_campaign`, `clone_ad_set` or `clone_ad` once per copy, in
+order, with the same options:
+
+```json
+{
+  "apply_acknowledgement": "APPLY_LIVE_META_ADS_CHANGES",
+  "copies": 3,
+  "source": {"object_type": "ad_set", "ad_account_id": "act_1", "ad_set_id": "123", "deep_copy": true}
+}
+```
+
+`object_type` is `campaign`, `ad_set` or `ad`; the other `source` fields are those of the matching
+clone tool (`deep_copy`, `status`, `rename`, `target_campaign_id`, `start_time`/`end_time`,
+`target_ad_set_id`, `name_suffix`). Copies default to `PAUSED`. The first failure stops the run and
+is never retried: the result lists the IDs already created, `failed_index` (zero-based) and the
+error, and is flagged as an error. Check Ads Manager before repeating, since a repeat creates more
+copies. Each copy is two Graph requests (identity check and copy) against the account's rate
+limits, and a synchronous deep copy is limited by Meta to 3 child ads.
+
+## Boosting an Instagram post
+
+`boost_instagram_post` promotes an existing organic Instagram post in one call by creating a
+campaign, an ad set, an ad creative (`source_instagram_media_id` + `instagram_user_id`, with
+optional `object_id` from `page_id` and optional `call_to_action`), and an ad.
+
+- **Objectives:** `OUTCOME_ENGAGEMENT` (`POST_ENGAGEMENT` / `ON_POST`), `OUTCOME_TRAFFIC`
+  (`LINK_CLICKS` / `WEBSITE` when `call_to_action` is provided, or `VISIT_INSTAGRAM_PROFILE` /
+  `INSTAGRAM_PROFILE` when omitted with `instagram_only=true`), and `OUTCOME_AWARENESS` (`REACH`).
+- **Safe default:** every created delivery object defaults to `PAUSED`. Passing `status=ACTIVE`
+  requires `apply_acknowledgement=APPLY_LIVE_META_ADS_CHANGES`.
+- **Partial failures:** the four-step write is not atomic and never rolls back automatically. If a
+  step fails mid-flow, the response includes the IDs already created, the failed step, the
+  remaining `not_attempted` steps, and a sanitized error. Reconcile in Meta Ads Manager before
+  retrying.
 
 ## Live smoke test
 

@@ -957,7 +957,7 @@ fn append_attribution_windows(
     Ok(())
 }
 
-fn normalize_page(payload: Value, max_rows: usize) -> Result<InsightPage, PublicError> {
+pub(crate) fn normalize_page(payload: Value, max_rows: usize) -> Result<InsightPage, PublicError> {
     let raw = serde_json::from_value::<RawInsightPage>(payload)
         .map_err(|_| PublicError::invalid_upstream("Meta returned an unexpected Insights page"))?;
     if raw.data.len() > max_rows {
@@ -1244,7 +1244,7 @@ fn nonempty(value: String) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn normalize_object_id(raw: &str) -> Option<String> {
+pub(crate) fn normalize_object_id(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let (prefix, digits) = match raw.strip_prefix("act_") {
         Some(digits) => ("act_", digits),
@@ -1282,7 +1282,7 @@ fn validate_time_range(range: &InsightTimeRange) -> Result<(), PublicError> {
     Ok(())
 }
 
-fn valid_date(value: &str) -> bool {
+pub(crate) fn valid_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10
         || bytes[4] != b'-'

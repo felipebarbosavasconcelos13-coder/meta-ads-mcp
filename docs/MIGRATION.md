@@ -1,6 +1,6 @@
 # Moving from Python
 
-The Rust version keeps the main advertising workflows and expands to 131 tools, compared with 78 in
+The Rust version keeps the main advertising workflows and expands to 136 tools, compared with 78 in
 [Python 1.2.0](https://github.com/EfrainTorres/armavita-meta-ads-mcp/tree/102f07fefa35dc94af5a00661ac51cfc16b63155).
 Both versions use local stdio and AGPLv3-only licensing. Some inputs and results have changed,
 including for tools whose names stayed the same.
@@ -49,4 +49,5 @@ with the tool name and steps to reproduce.
 
 For customer-audience uploads using mobile/app identifiers (`MADID`/`APPUID`), check Meta's hashing
 requirements; its SDK and examples differ. Advanced features also depend on Meta permissions and
-asset eligibility. WhatsApp-specific workflows are not included.
+asset eligibility. Click-to-WhatsApp ads are supported; WhatsApp Business account administration
+is not included.

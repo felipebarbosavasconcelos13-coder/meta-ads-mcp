@@ -9,6 +9,10 @@ use crate::{
 };
 
 const MAX_COUNTRIES: usize = 250;
+const MAX_GEO_REGIONS: usize = 200;
+const MAX_GEO_CITIES: usize = 250;
+const MAX_GEO_ZIPS: usize = 1_000;
+const MAX_GEO_CUSTOM_LOCATIONS: usize = 200;
 const MAX_TARGETING_IDS: usize = 500;
 const MAX_FLEXIBLE_GROUPS: usize = 25;
 const MAX_FLEXIBLE_ITEMS: usize = 1_000;
@@ -22,7 +26,7 @@ type EstimateRequest = (String, Vec<(String, String)>);
 pub struct EstimateAudienceSizeInput {
     /// Numeric Meta ad-account ID, with or without the `act_` prefix.
     pub ad_account_id: String,
-    /// Bounded common v26 targeting. At least one country is required.
+    /// Bounded common v27 targeting. At least one location is required.
     pub targeting: AudienceEstimateTargeting,
 }
 
@@ -70,12 +74,83 @@ pub struct AudienceEstimateTargeting {
     pub targeting_automation: Option<TargetingAutomation>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+/// Where to deliver. Set at least one of `countries`, `regions`, `cities`, `zips`, or
+/// `custom_locations`; region, city, and zip keys come from `search_geo_locations`.
+/// Meta rejects overlapping locations (such as a country plus one of its regions).
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EstimateGeoLocations {
-    /// One through 250 two-letter uppercase country codes.
-    #[schemars(length(min = 1, max = 250), inner(length(min = 2, max = 2)))]
+    /// Up to 250 two-letter uppercase country codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 250), inner(length(min = 2, max = 2)))]
     pub countries: Vec<String>,
+    /// Up to 200 states, provinces, or regions by numeric key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 200))]
+    pub regions: Option<Vec<GeoRegion>>,
+    /// Up to 250 cities by numeric key, optionally with a delivery radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 250))]
+    pub cities: Option<Vec<GeoCity>>,
+    /// Up to 1,000 postal codes keyed as `CC:code`, such as `US:94304`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1_000))]
+    pub zips: Option<Vec<GeoZip>>,
+    /// Up to 200 latitude/longitude points with a radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 200))]
+    pub custom_locations: Option<Vec<GeoCustomLocation>>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeoRegion {
+    /// Numeric region key from `search_geo_locations`.
+    #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeoCity {
+    /// Numeric city key from `search_geo_locations`.
+    #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
+    pub key: String,
+    /// Radius around the city: 10 through 50 miles or 17 through 80 kilometers.
+    /// Set together with `distance_unit`; omit both for the city alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 10, max = 80))]
+    pub radius: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_unit: Option<DistanceUnit>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeoZip {
+    /// Postal-code key `CC:code` from `search_geo_locations`, such as `US:94304`.
+    #[schemars(length(min = 4, max = 24))]
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeoCustomLocation {
+    #[schemars(range(min = -90.0, max = 90.0))]
+    pub latitude: f64,
+    #[schemars(range(min = -180.0, max = 180.0))]
+    pub longitude: f64,
+    /// Radius around the point: 0.63 through 50 miles or 1 through 80 kilometers.
+    #[schemars(range(min = 0.63, max = 80.0))]
+    pub radius: f64,
+    pub distance_unit: DistanceUnit,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceUnit {
+    Mile,
+    Kilometer,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -290,18 +365,7 @@ fn build_request(input: &EstimateAudienceSizeInput) -> Result<EstimateRequest, P
 }
 
 fn validate_targeting(targeting: &AudienceEstimateTargeting) -> Result<(), PublicError> {
-    let countries = &targeting.geo_locations.countries;
-    if countries.is_empty()
-        || countries.len() > MAX_COUNTRIES
-        || countries.iter().any(|country| {
-            country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_uppercase())
-        })
-    {
-        return Err(PublicError::invalid_input(
-            "countries must contain 1 through 250 two-letter uppercase codes",
-            "Use codes such as `US`, `GB`, or `CA`",
-        ));
-    }
+    validate_geo_locations(&targeting.geo_locations)?;
     if targeting
         .age_min
         .is_some_and(|age| !(13..=65).contains(&age))
@@ -466,6 +530,113 @@ fn parse_estimate(payload: Value) -> Result<AudienceSizeEstimate, PublicError> {
     })
 }
 
+/// Validate `geo_locations` against Meta's v27 location-targeting limits.
+pub(crate) fn validate_geo_locations(geo: &EstimateGeoLocations) -> Result<(), PublicError> {
+    let countries = &geo.countries;
+    if countries.len() > MAX_COUNTRIES
+        || countries.iter().any(|country| {
+            country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_uppercase())
+        })
+    {
+        return Err(PublicError::invalid_input(
+            "countries must contain up to 250 two-letter uppercase codes",
+            "Use codes such as `US`, `GB`, or `CA`",
+        ));
+    }
+    if countries.is_empty()
+        && geo.regions.is_none()
+        && geo.cities.is_none()
+        && geo.zips.is_none()
+        && geo.custom_locations.is_none()
+    {
+        return Err(PublicError::invalid_input(
+            "geo_locations must include at least one location",
+            "Set countries, regions, cities, zips, or custom_locations",
+        ));
+    }
+    if let Some(regions) = &geo.regions
+        && (regions.is_empty()
+            || regions.len() > MAX_GEO_REGIONS
+            || regions.iter().any(|region| !valid_numeric_id(&region.key)))
+    {
+        return Err(PublicError::invalid_input(
+            "regions must contain 1 through 200 numeric region keys",
+            "Look up region keys with search_geo_locations",
+        ));
+    }
+    if let Some(cities) = &geo.cities {
+        if cities.is_empty()
+            || cities.len() > MAX_GEO_CITIES
+            || cities.iter().any(|city| !valid_numeric_id(&city.key))
+        {
+            return Err(PublicError::invalid_input(
+                "cities must contain 1 through 250 numeric city keys",
+                "Look up city keys with search_geo_locations",
+            ));
+        }
+        for city in cities {
+            let valid = match (city.radius, city.distance_unit) {
+                (None, None) => true,
+                (Some(radius), Some(DistanceUnit::Mile)) => (10..=50).contains(&radius),
+                (Some(radius), Some(DistanceUnit::Kilometer)) => (17..=80).contains(&radius),
+                _ => false,
+            };
+            if !valid {
+                return Err(PublicError::invalid_input(
+                    "city radius must be 10-50 miles or 17-80 kilometers, set with distance_unit",
+                    "Set radius and distance_unit together, or omit both for the city alone",
+                ));
+            }
+        }
+    }
+    if let Some(zips) = &geo.zips
+        && (zips.is_empty()
+            || zips.len() > MAX_GEO_ZIPS
+            || zips.iter().any(|zip| !valid_zip_key(&zip.key)))
+    {
+        return Err(PublicError::invalid_input(
+            "zips must contain 1 through 1,000 `CC:code` postal keys",
+            "Look up postal-code keys with search_geo_locations, such as `US:94304`",
+        ));
+    }
+    if let Some(locations) = &geo.custom_locations {
+        if locations.is_empty() || locations.len() > MAX_GEO_CUSTOM_LOCATIONS {
+            return Err(PublicError::invalid_input(
+                "custom_locations must contain 1 through 200 points",
+                "Split very large point lists across ad sets",
+            ));
+        }
+        for location in locations {
+            let radius_range = match location.distance_unit {
+                DistanceUnit::Mile => 0.63..=50.0,
+                DistanceUnit::Kilometer => 1.0..=80.0,
+            };
+            if !(-90.0..=90.0).contains(&location.latitude)
+                || !(-180.0..=180.0).contains(&location.longitude)
+                || !radius_range.contains(&location.radius)
+            {
+                return Err(PublicError::invalid_input(
+                    "custom location is outside Meta's coordinate or radius limits",
+                    "Use latitude -90..90, longitude -180..180, and a radius of 0.63-50 miles or 1-80 kilometers",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_zip_key(key: &str) -> bool {
+    let Some((country, code)) = key.split_once(':') else {
+        return false;
+    };
+    country.len() == 2
+        && country.bytes().all(|byte| byte.is_ascii_uppercase())
+        && (1..=20).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b' ' || byte == b'-')
+}
+
 fn valid_numeric_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_DIGITS
@@ -565,6 +736,20 @@ mod tests {
             id: "not-an-id".to_owned(),
         }]);
         assert!(build_request(&input).is_err());
+    }
+
+    #[test]
+    fn estimates_city_radius_targeting_without_countries() {
+        let mut input = serde_json::to_value(minimal_input()).expect("serialize input");
+        input["targeting"]["geo_locations"] =
+            json!({"cities": [{"key": "2420605", "radius": 17, "distance_unit": "kilometer"}]});
+        let input: EstimateAudienceSizeInput = serde_json::from_value(input).expect("valid input");
+        let (_, query) = build_request(&input).expect("valid request");
+        let targeting: Value = serde_json::from_str(&query[0].1).expect("targeting JSON");
+        assert_eq!(
+            targeting["geo_locations"],
+            json!({"cities": [{"key": "2420605", "radius": 17, "distance_unit": "kilometer"}]})
+        );
     }
 
     #[test]

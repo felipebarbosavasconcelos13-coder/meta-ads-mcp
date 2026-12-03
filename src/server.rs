@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rmcp::{
     Json, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -116,6 +118,7 @@ use crate::{
         TargetingCategoryPage, search_behaviors, search_demographics, search_geo_locations,
         search_interests, suggest_interests,
     },
+    usage_log::UsageLog,
 };
 
 const SERVER_INSTRUCTIONS: &str = "Use this server for Meta Ads delivery, audiences, reports, media, catalogs, CAPI, partnerships, reach/frequency, and Threads. Keep credentials outside tools; never place access tokens in prompts. Prefer typed tools. For uncommon v27 writes, build and review one frozen request; plans are not atomic. Apply needs APPLY_LIVE_META_ADS_CHANGES; removals need CONFIRM_META_ADS_REMOVALS. Writes are one-shot: reconcile unknown outcomes before retrying. Read current state first; page with next_cursor only as needed.";
@@ -128,30 +131,17 @@ pub struct MetaAdsServer {
     pub(crate) graph: GraphClient,
     pub(crate) media_root: Option<std::path::PathBuf>,
     plans: MutationPlanStore,
-    /// Read-only proxy to Meta's official MCP server, when enabled.
+    /// Proxy to Meta's official MCP server, when enabled: reads, plus the
+    /// phase 2 writes with `META_ADS_OFFICIAL_WRITES=on`.
     official: Option<OfficialBridge>,
+    /// Local tool usage counter (`META_ADS_USAGE_LOG`); `None` when disabled.
+    usage: Option<Arc<UsageLog>>,
 }
 
 impl MetaAdsServer {
     pub fn new(config: MetaConfig) -> Result<Self, StartupError> {
         let graph = GraphClient::new(&config)?;
-        let mut tool_router = Self::tool_router()
-            + Self::automation_router()
-            + Self::ad_engagement_router()
-            + Self::creative_previews_router()
-            + Self::ad_inspection_router()
-            + Self::ad_library_mutations_router()
-            + Self::experiences_router()
-            + Self::extensions_router()
-            + Self::budget_schedules_router()
-            + Self::asset_admin_router()
-            + Self::page_media_router()
-            + Self::catalog_admin_router()
-            + Self::lead_forms_router()
-            + Self::engagement_audiences_router()
-            + Self::access_token_router()
-            + Self::insights_export_router()
-            + Self::batch_read_router();
+        let mut tool_router = Self::full_tool_router();
         if let Some(enabled) = &config.toolsets {
             for tool in tool_router.list_all() {
                 if crate::toolsets::toolset_of(&tool.name)
@@ -168,14 +158,42 @@ impl MetaAdsServer {
         let official = config
             .official_mcp_url
             .filter(|_| official_enabled)
-            .map(|url| OfficialBridge::new(url, config.access_token.clone()));
+            .map(|url| {
+                OfficialBridge::new(url, config.access_token.clone())
+                    .with_writes(config.official_writes)
+            });
         Ok(Self {
             tool_router,
             graph,
             media_root: config.media_root,
             plans: MutationPlanStore::new(),
             official,
+            usage: config.usage_log.map(|path| Arc::new(UsageLog::new(path))),
         })
+    }
+
+    /// Every local tool, before the `META_ADS_TOOLSETS` filter.
+    fn full_tool_router() -> ToolRouter<Self> {
+        Self::tool_router()
+            + Self::automation_router()
+            + Self::ad_engagement_router()
+            + Self::creative_previews_router()
+            + Self::ad_inspection_router()
+            + Self::ad_library_mutations_router()
+            + Self::experiences_router()
+            + Self::extensions_router()
+            + Self::budget_schedules_router()
+            + Self::asset_admin_router()
+            + Self::page_media_router()
+            + Self::catalog_admin_router()
+            + Self::lead_forms_router()
+            + Self::engagement_audiences_router()
+            + Self::access_token_router()
+            + Self::insights_export_router()
+            + Self::batch_read_router()
+            + Self::diagnostics_router()
+            + Self::bulk_duplicate_router()
+            + Self::ig_boost_router()
     }
 
     /// The local tool catalog (without the official bridge's tools).
@@ -633,7 +651,7 @@ impl MetaAdsServer {
 
     #[tool(
         name = "upload_ad_image_asset",
-        description = "Upload or cross-account-copy one JPEG/PNG ad image; local paths are confined to META_MEDIA_ROOT.",
+        description = "Upload a local JPEG/PNG from META_MEDIA_ROOT, fetch one from a public HTTPS URL, or copy an image across accounts.",
         annotations(
             title = "Upload Meta ad image",
             read_only_hint = false,
@@ -1732,9 +1750,47 @@ impl ServerHandler for MetaAdsServer {
         Ok(())
     }
 
-    /// Local tools first; an unknown name on the official allowlist goes to
-    /// the bridge, everything else gets the router's "tool not found".
+    /// Local tools first; an unknown name on the official read or write
+    /// allowlist goes to the bridge, which refuses writes while they are
+    /// disabled; everything else gets the router's "tool not found".
     async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let name = self.usage.is_some().then(|| request.name.to_string());
+        let response = self.dispatch_tool(request, context).await;
+        // Only tools this process actually serves are counted; unknown or
+        // filtered-out names, and official writes the bridge hid or refused
+        // as unlisted, are never recorded. Decided after dispatch so the
+        // bridge's prepared tool list is known.
+        let usage = self.usage.as_ref().zip(name).and_then(|(log, name)| {
+            let served = self.tool_router.has_route(&name)
+                || self
+                    .official
+                    .as_ref()
+                    .is_some_and(|official| official.serves(&name));
+            served
+                .then(|| crate::toolsets::toolset_of(&name))
+                .flatten()
+                .map(|toolset| (log, name, toolset))
+        });
+        if let Some((log, tool, toolset)) = usage {
+            let ok = match &response {
+                Ok(rmcp::model::CallToolResponse::Complete(result)) => {
+                    result.is_error != Some(true)
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            log.record(&tool, toolset, ok);
+        }
+        response
+    }
+}
+
+impl MetaAdsServer {
+    async fn dispatch_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -1757,6 +1813,27 @@ impl ServerHandler for MetaAdsServer {
         let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(context).await
     }
+}
+
+/// Every tool name per toolset (local tools plus the official allowlist), for
+/// the usage report.
+pub(crate) fn tool_catalog_by_toolset()
+-> std::collections::BTreeMap<crate::toolsets::Toolset, std::collections::BTreeSet<String>> {
+    let mut catalog = std::collections::BTreeMap::<_, std::collections::BTreeSet<String>>::new();
+    let local = MetaAdsServer::full_tool_router()
+        .list_all()
+        .into_iter()
+        .map(|tool| tool.name.to_string());
+    let official = crate::official_bridge::READ_ALLOWLIST
+        .into_iter()
+        .chain(crate::official_bridge::WRITE_ALLOWLIST)
+        .map(str::to_owned);
+    for name in local.chain(official) {
+        if let Some(set) = crate::toolsets::toolset_of(&name) {
+            catalog.entry(set).or_default().insert(name);
+        }
+    }
+    catalog
 }
 
 fn tools_list_result(
@@ -1810,6 +1887,7 @@ mod tests {
                 "batch_catalog_items",
                 "batch_products",
                 "batch_read",
+                "boost_instagram_post",
                 "build_mutation_plan",
                 "change_ad_labels",
                 "clone_ad",
@@ -1841,6 +1919,7 @@ mod tests {
                 "delete_custom_conversion",
                 "delete_test_lead",
                 "discard_mutation_plan",
+                "duplicate_ad_object",
                 "ensure_audience_set",
                 "estimate_audience_size",
                 "export_insights_job",
@@ -1866,6 +1945,7 @@ mod tests {
                 "list_catalog_resources",
                 "list_custom_audiences",
                 "list_custom_conversions",
+                "list_delivery_issues",
                 "list_insights",
                 "list_pages",
                 "list_product_catalogs",
@@ -1909,6 +1989,8 @@ mod tests {
                 "read_insights_job_results",
                 "read_instant_experiences",
                 "read_lead_data",
+                "read_opportunity_score",
+                "read_performance_trend",
                 "read_reach_frequency_prediction",
                 "read_value_rules",
                 "revoke_branded_content_ad_permission",
@@ -1942,12 +2024,10 @@ mod tests {
         for tool in tools {
             let schema = serde_json::to_string(&tool.input_schema).unwrap();
             assert!(!schema.contains("meta_access_token"));
-            assert!(
-                !serde_json::to_string(&tool)
-                    .unwrap()
-                    .to_ascii_lowercase()
-                    .contains("whatsapp")
-            );
+            // WhatsApp ad CTAs and destinations are typed inputs; no tool is a
+            // WhatsApp Business messaging tool.
+            assert!(!tool.name.to_ascii_lowercase().contains("whatsapp"));
+            assert!(!schema.contains("whats_app_business"));
             if tool.name.as_ref() != "read_ad_image" {
                 assert!(
                     tool.output_schema.is_some(),
@@ -1957,7 +2037,8 @@ mod tests {
             }
             let annotations = tool.annotations.unwrap();
             match tool.name.as_ref() {
-                "clone_ad"
+                "boost_instagram_post"
+                | "clone_ad"
                 | "clone_ad_set"
                 | "clone_campaign"
                 | "create_ad"
@@ -1973,6 +2054,7 @@ mod tests {
                 | "create_reach_frequency_prediction"
                 | "send_capi_events"
                 | "create_threads_account"
+                | "duplicate_ad_object"
                 | "grant_branded_content_ad_permission"
                 | "build_mutation_plan"
                 | "upload_ad_image_asset"
@@ -2071,9 +2153,9 @@ mod tests {
             );
             assert!(output.pointer("/$defs/MetaErrorDetails").is_none());
         }
-        // Some clients cap one message at 1 MiB; keep a wide margin.
+        // Some clients cap one message at 1 MiB; keep the local catalog under half.
         let catalog = serde_json::to_string(&tools).unwrap().len();
-        assert!(catalog < 480_000, "tools/list grew to {catalog} bytes");
+        assert!(catalog < 512_000, "tools/list grew to {catalog} bytes");
     }
 
     #[test]
@@ -2113,17 +2195,17 @@ mod tests {
         .unwrap();
         assert!(server.official.is_some());
         let local = server.tool_definitions();
-        assert_eq!(local.len(), 131);
+        assert_eq!(local.len(), 136);
 
         let (tools, complete) = server.all_tools().await;
         assert!(complete);
-        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+        assert_eq!(tools.len(), 136 + FAKE_ALLOWED.len());
         let names = tools
             .iter()
             .map(|tool| tool.name.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(
-            names[..131],
+            names[..136],
             local
                 .iter()
                 .map(|tool| tool.name.as_ref())
@@ -2153,7 +2235,7 @@ mod tests {
 
         let (tools, complete) = server.all_tools().await;
         assert!(!complete);
-        assert_eq!(tools.len(), 131);
+        assert_eq!(tools.len(), 136);
     }
 
     #[test]
@@ -2253,7 +2335,7 @@ mod tests {
         let (client, mut changed) = connect_notified_client(server).await;
 
         // First listing fails while the official server is down, returning local tools only.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
 
         // Bring the official server back up; the background task must recover and notify.
         fake.set_fail_init(false);
@@ -2264,7 +2346,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2295,7 +2377,7 @@ mod tests {
 
         let (client, mut changed) = connect_notified_client(server).await;
 
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
 
         // Server recovers during the 60s listing cooldown; an explicit call connects at once.
         fake.set_fail_init(false);
@@ -2326,7 +2408,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         // The sleeping background loop must wake up and exit promptly once Ready.
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
@@ -2349,7 +2431,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         // 401 drops the session via reset() -> State::Broken.
@@ -2367,7 +2449,7 @@ mod tests {
         let started = std::time::Instant::now();
         let tools = client.peer().list_all_tools().await.unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(tools.len(), 131);
+        assert_eq!(tools.len(), 136);
         assert!(
             elapsed < Duration::from_millis(700),
             "listing after reset() must not block on handshake; took {elapsed:?}"
@@ -2380,7 +2462,7 @@ mod tests {
             .expect("notification channel stayed open");
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         client.cancel().await.unwrap();
     }
@@ -2413,9 +2495,9 @@ mod tests {
         let (client, mut changed) = connect_notified_client(server).await;
 
         // First listing fails and schedules one background task; repeated listings do not duplicate it.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
         assert!(bridge.is_reconnecting());
 
         // Poll until the background loop exits after its retry window.
@@ -2541,7 +2623,7 @@ mod tests {
 
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         let handle = client
@@ -2646,7 +2728,7 @@ mod tests {
         peer: &rmcp::Peer<rmcp::RoleClient>,
         fake: &crate::official_bridge::tests::FakeOfficial,
     ) {
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 136);
         fake.set_fail_init(false);
         let result = peer
             .call_tool(rmcp::model::CallToolRequestParams::new("ads_get_errors"))
@@ -2725,7 +2807,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
 
         subscription.cancel().await.unwrap();
@@ -2753,7 +2835,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2830,7 +2912,7 @@ mod tests {
         );
         assert_eq!(
             client.peer().list_all_tools().await.unwrap().len(),
-            131 + FAKE_ALLOWED.len()
+            136 + FAKE_ALLOWED.len()
         );
         wait_for_reconnect_stop(&bridge, Duration::from_secs(1)).await;
         client.cancel().await.unwrap();
@@ -2915,7 +2997,7 @@ mod tests {
         let client = connect_client(server).await;
 
         // The first listing waits for the (failing) handshake.
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 131);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 136);
         // During the cooldown the listing must not touch the network.
         let started = std::time::Instant::now();
         let tools = tokio::time::timeout(
@@ -2925,9 +3007,169 @@ mod tests {
         .await
         .expect("listing during the cooldown must answer at once")
         .unwrap();
-        assert_eq!(tools.len(), 131);
+        assert_eq!(tools.len(), 136);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_counted_without_arguments_and_unknown_names_are_skipped() {
+        use crate::official_bridge::tests::{FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let dir = crate::usage_log::tests::temp_dir("server");
+        let path = dir.join("usage.jsonl");
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("http://127.0.0.1:9/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url)
+                .with_usage_log(path.clone()),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+        let arguments = |value: serde_json::Value| value.as_object().cloned().unwrap();
+
+        let official = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_get_errors").with_arguments(
+                    arguments(serde_json::json!({ "ad_account_id": "act_987654" })),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(official.is_error, Some(true), "{official:?}");
+        // Invalid input fails locally, before any network call.
+        let local = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("read_campaign").with_arguments(arguments(
+                    serde_json::json!({ "campaign_id": "secret-value" }),
+                )),
+            )
+            .await;
+        assert!(
+            local.is_err() || local.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+            "{local:?}"
+        );
+        let _ = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("not_a_tool"))
+            .await;
+        let _ = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(FAKE_BLOCKED[0]))
+            .await;
+
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                if contents.lines().count() >= 2 {
+                    break contents;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("usage lines must be written");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let contents = std::fs::read_to_string(&path).unwrap_or(contents);
+        let lines = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let today = crate::usage_log::today_utc();
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({"day": today, "tool": "ads_get_errors", "toolset": "official", "ok": true}),
+                serde_json::json!({"day": today, "tool": "read_campaign", "toolset": "core", "ok": false}),
+            ],
+            "{contents}"
+        );
+        for secret in [
+            "act_987654",
+            "987654",
+            "secret-value",
+            FAKE_TOKEN,
+            "not_a_tool",
+            FAKE_BLOCKED[0],
+        ] {
+            assert!(!contents.contains(secret), "{secret} leaked: {contents}");
+        }
+        drop(client);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn official_write_hidden_by_prepare_tool_is_not_counted() {
+        use crate::official_bridge::tests::{FAKE_TOKEN, FakeOfficial};
+
+        let dir = crate::usage_log::tests::temp_dir("hidden-write");
+        let path = dir.join("usage.jsonl");
+        let fake = FakeOfficial::start().await;
+        fake.set_clashing_write("ads_pixel_event_create");
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("http://127.0.0.1:9/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url)
+                .with_official_writes()
+                .with_usage_log(path.clone()),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+        let ack = |value: serde_json::Value| {
+            let mut arguments = value.as_object().cloned().unwrap();
+            arguments.insert(
+                "apply_acknowledgement".to_owned(),
+                serde_json::json!("APPLY_LIVE_META_ADS_CHANGES"),
+            );
+            arguments
+        };
+
+        // Hidden write first: it must not be counted even before any listing.
+        let hidden = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_pixel_event_create")
+                    .with_arguments(ack(serde_json::json!({ "pixel_id": "1" }))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden.is_error, Some(true), "{hidden:?}");
+        let listed = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_pixel_event_update")
+                    .with_arguments(ack(serde_json::json!({ "pixel_id": "1" }))),
+            )
+            .await
+            .unwrap();
+        assert_ne!(listed.is_error, Some(true), "{listed:?}");
+        assert_eq!(fake.rpc_count("tools/call"), 1);
+
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                if contents.lines().count() >= 1 {
+                    break contents;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("usage lines must be written");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let contents = std::fs::read_to_string(&path).unwrap_or(contents);
+        let tools = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["tool"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tools,
+            [serde_json::json!("ads_pixel_event_update")],
+            "{contents}"
+        );
+        drop(client);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2943,7 +3185,7 @@ mod tests {
         let client = connect_client(server).await;
 
         let tools = client.peer().list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+        assert_eq!(tools.len(), 136 + FAKE_ALLOWED.len());
 
         let result = client
             .peer()
@@ -2984,6 +3226,93 @@ mod tests {
         client.cancel().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn mcp_official_writes_follow_the_switch_and_never_forward_stays_hidden() {
+        use crate::official_bridge::{
+            NEVER_FORWARD, WRITE_ALLOWLIST,
+            tests::{FAKE_ALLOWED, FAKE_TOKEN, FakeOfficial},
+        };
+
+        let arguments = serde_json::json!({
+            "pixel_id": "123",
+            "apply_acknowledgement": "APPLY_LIVE_META_ADS_CHANGES",
+            "removal_acknowledgement": "CONFIRM_META_ADS_REMOVALS",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+        for writes in [false, true] {
+            let fake = FakeOfficial::start().await;
+            let mut config =
+                MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                    .with_official_mcp(&fake.url);
+            if writes {
+                config = config.with_official_writes();
+            }
+            let client = connect_client(MetaAdsServer::new(config).unwrap()).await;
+
+            let tools = client.peer().list_all_tools().await.unwrap();
+            let expected_remote =
+                FAKE_ALLOWED.len() + if writes { WRITE_ALLOWLIST.len() } else { 0 };
+            assert_eq!(tools.len(), 136 + expected_remote, "writes={writes}");
+            for name in WRITE_ALLOWLIST {
+                let listed = tools.iter().find(|tool| tool.name == name);
+                assert_eq!(listed.is_some(), writes, "{name}");
+                if let Some(tool) = listed {
+                    let annotations = tool.annotations.as_ref().unwrap();
+                    assert_eq!(annotations.read_only_hint, Some(false), "{name}");
+                    assert_eq!(annotations.idempotent_hint, Some(false), "{name}");
+                }
+            }
+            for name in NEVER_FORWARD {
+                assert!(!tools.iter().any(|tool| tool.name == name), "{name}");
+                let refused = client
+                    .peer()
+                    .call_tool(
+                        rmcp::model::CallToolRequestParams::new(name)
+                            .with_arguments(arguments.clone()),
+                    )
+                    .await;
+                assert!(
+                    refused.is_err() || refused.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+                    "{name}: {refused:?}"
+                );
+            }
+
+            let result = client
+                .peer()
+                .call_tool(
+                    rmcp::model::CallToolRequestParams::new("ads_pixel_event_delete")
+                        .with_arguments(arguments.clone()),
+                )
+                .await
+                .unwrap();
+            if writes {
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+                assert_eq!(
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|body| body.get("echo_arguments")),
+                    Some(&serde_json::json!({ "pixel_id": "123" }))
+                );
+                assert_eq!(fake.rpc_count("tools/call"), 1);
+            } else {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|body| body.pointer("/error/code")),
+                    Some(&serde_json::json!("OFFICIAL_WRITES_DISABLED"))
+                );
+                assert_eq!(fake.rpc_count("tools/call"), 0);
+            }
+            client.cancel().await.unwrap();
+        }
+    }
+
     #[test]
     fn toolsets_without_official_disable_the_bridge() {
         let config = || {
@@ -3010,7 +3339,7 @@ mod tests {
         ))
         .unwrap()
         .tool_definitions();
-        assert_eq!(tools.len(), 131);
+        assert_eq!(tools.len(), 136);
 
         for tool in &tools {
             let schema = serde_json::to_value(&tool.input_schema).unwrap();
@@ -3029,6 +3358,11 @@ mod tests {
         }
 
         for (tool_name, pointer, expected) in [
+            (
+                "boost_instagram_post",
+                "/properties/countries/maxItems",
+                250,
+            ),
             (
                 "create_ad_set",
                 "/$defs/EstimateGeoLocations/properties/countries/maxItems",

@@ -150,6 +150,62 @@ pub(crate) fn credential_key(key: &str) -> bool {
         || normalized.ends_with("_token")
 }
 
+/// Parent object of the only credential-shaped key accepted anywhere: Meta v27
+/// ("Boost Existing Instagram Media as Partnership Ads") sends a creator's
+/// partnership ad code as `branded_content.instagram_boost_post_access_token`
+/// on an ad creative.
+pub(crate) const PARTNERSHIP_AD_CODE_PARENT: &str = "branded_content";
+/// Meta's exact v27 name for the partnership ad code inside `branded_content`.
+pub(crate) const PARTNERSHIP_AD_CODE_KEY: &str = "instagram_boost_post_access_token";
+const MAX_PARTNERSHIP_AD_CODE_CHARS: usize = 128;
+
+/// Full path to `branded_content` in an ad-creative payload: top level only.
+pub(crate) const CREATIVE_PARTNERSHIP_AD_CODE_PATH: &[&str] = &[PARTNERSHIP_AD_CODE_PARENT];
+/// Full path to `branded_content` in an ad payload: its inline `creative` spec.
+pub(crate) const AD_PARTNERSHIP_AD_CODE_PATH: &[&str] = &["creative", PARTNERSHIP_AD_CODE_PARENT];
+
+/// Remaining path to the allowed `branded_content` object after entering
+/// `key`, or `None` once the walk left that exact path (arrays included).
+pub(crate) fn partnership_ad_code_descend<'a>(
+    remaining: Option<&'a [&'a str]>,
+    key: &str,
+) -> Option<&'a [&'a str]> {
+    match remaining {
+        Some([first, rest @ ..]) if *first == key => Some(rest),
+        _ => None,
+    }
+}
+
+/// True only for the exact partnership ad-code key inside the exact
+/// `branded_content` object reached by the full allowed path (`remaining`
+/// fully consumed). Every other credential key, and this key anywhere else
+/// (for example under `object_story_spec.branded_content`), stays blocked.
+pub(crate) fn partnership_ad_code_field(remaining: Option<&[&str]>, key: &str) -> bool {
+    remaining.is_some_and(<[&str]>::is_empty) && key == PARTNERSHIP_AD_CODE_KEY
+}
+
+/// Prefixes of Meta (`EAA`) and Instagram (`IGAA`, `IGQV`, `IGQW`) user
+/// access tokens; a partnership ad code never starts with them.
+/// Any value with one of these prefixes is refused, whatever its length.
+const ACCESS_TOKEN_PREFIXES: [&str; 4] = ["EAA", "IGAA", "IGQV", "IGQW"];
+
+/// Normalize a creator's partnership ad code: a short opaque code, never an
+/// access token, URL, or credential assignment.
+pub(crate) fn partnership_ad_code(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    let looks_like_access_token = ACCESS_TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| code.starts_with(prefix));
+    (!code.is_empty()
+        && code.chars().count() <= MAX_PARTNERSHIP_AD_CODE_CHARS
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && !looks_like_access_token
+        && !credential_value(code))
+    .then(|| code.to_owned())
+}
+
 pub(crate) fn credential_value(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if (lower.starts_with('{') || lower.starts_with('['))
@@ -261,5 +317,115 @@ mod tests {
         }))
         .unwrap();
         assert!(encode_nonempty_object(&opaque_id, "rule").is_ok());
+
+        // The partnership ad-code exception is never applied to generic objects.
+        let ad_code = serde_json::from_value(json!({
+            "branded_content": {"instagram_boost_post_access_token": "123456"}
+        }))
+        .unwrap();
+        assert!(encode_nonempty_object(&ad_code, "rule").is_err());
+    }
+
+    #[test]
+    fn partnership_ad_code_exception_is_exact_and_nominal() {
+        use super::{
+            AD_PARTNERSHIP_AD_CODE_PATH, CREATIVE_PARTNERSHIP_AD_CODE_PATH, credential_key,
+            partnership_ad_code, partnership_ad_code_descend, partnership_ad_code_field,
+        };
+
+        let walk = |root: &'static [&'static str], path: &[&str]| {
+            path.iter().try_fold(root, |remaining, key| {
+                partnership_ad_code_descend(Some(remaining), key)
+            })
+        };
+        const KEY: &str = "instagram_boost_post_access_token";
+        assert!(credential_key(KEY));
+        assert!(partnership_ad_code_field(
+            walk(CREATIVE_PARTNERSHIP_AD_CODE_PATH, &["branded_content"]),
+            KEY
+        ));
+        assert!(partnership_ad_code_field(
+            walk(
+                AD_PARTNERSHIP_AD_CODE_PATH,
+                &["creative", "branded_content"]
+            ),
+            KEY
+        ));
+        for (root, path, key) in [
+            (CREATIVE_PARTNERSHIP_AD_CODE_PATH, &[][..], KEY),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["object_story_spec"][..],
+                KEY,
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["object_story_spec", "branded_content"][..],
+                KEY,
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["creative", "branded_content"][..],
+                KEY,
+            ),
+            (AD_PARTNERSHIP_AD_CODE_PATH, &["branded_content"][..], KEY),
+            (
+                AD_PARTNERSHIP_AD_CODE_PATH,
+                &["creative", "object_story_spec", "branded_content"][..],
+                KEY,
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["branded_content"][..],
+                "access_token",
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["branded_content"][..],
+                "Instagram_Boost_Post_Access_Token",
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["branded_content"][..],
+                "instagram-boost-post-access-token",
+            ),
+            (
+                CREATIVE_PARTNERSHIP_AD_CODE_PATH,
+                &["Branded_Content"][..],
+                KEY,
+            ),
+        ] {
+            assert!(
+                !partnership_ad_code_field(walk(root, path), key),
+                "{root:?} {path:?}.{key}"
+            );
+        }
+        assert!(!partnership_ad_code_field(None, KEY));
+
+        assert_eq!(
+            partnership_ad_code(" 17841400000000000 ").as_deref(),
+            Some("17841400000000000")
+        );
+        assert_eq!(partnership_ad_code("AbC-12_x").as_deref(), Some("AbC-12_x"));
+        for refused in [
+            "",
+            "   ",
+            "has space",
+            "token=abc",
+            "https://example.test/code",
+            &format!("EAA{}", "x".repeat(40)),
+            // Short EAA values are refused too, whatever their length.
+            "EAA",
+            "EAAB",
+            "EAAxyz123",
+            &format!("EAA{}", "x".repeat(28)),
+            "IGAAshort",
+            &format!("IGQV{}", "x".repeat(40)),
+            &format!("IGQW{}", "x".repeat(40)),
+            &format!("IGAA{}", "x".repeat(40)),
+            &"1".repeat(129),
+        ] {
+            assert!(partnership_ad_code(refused).is_none(), "{refused}");
+        }
     }
 }

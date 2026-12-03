@@ -20,7 +20,8 @@ pub(crate) enum Toolset {
     Business,
     Automation,
     Planning,
-    /// Read-only tools proxied from Meta's official MCP server.
+    /// Tools proxied from Meta's official MCP server (writes only with
+    /// `META_ADS_OFFICIAL_WRITES=on`).
     Official,
 }
 
@@ -82,6 +83,7 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "create_ad"
         | "update_ad"
         | "clone_ad"
+        | "duplicate_ad_object"
         | "list_ad_creatives"
         | "read_ad_creative"
         | "create_ad_creative"
@@ -100,6 +102,8 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "inspect_ad_object"
         | "read_ad_inventory"
         | "list_recommendations"
+        | "read_opportunity_score"
+        | "list_delivery_issues"
         | "manage_ad_label"
         | "change_ad_labels"
         | "build_mutation_plan"
@@ -123,14 +127,16 @@ pub(crate) fn toolset_of(tool: &str) -> Option<Toolset> {
         | "estimate_audience_size"
         | "query_targeting"
         | "inspect_access_token"
-        | "batch_read" => Core,
+        | "batch_read"
+        | "boost_instagram_post" => Core,
         "list_insights"
         | "create_insights_job"
         | "read_insights_job"
         | "read_insights_job_results"
         | "create_report"
         | "list_ad_custom_derived_metrics"
-        | "export_insights_job" => Insights,
+        | "export_insights_job"
+        | "read_performance_trend" => Insights,
         "list_custom_audiences"
         | "read_custom_audience"
         | "create_custom_audience"
@@ -261,9 +267,14 @@ mod tests {
 
     #[test]
     fn every_official_tool_belongs_to_the_official_toolset() {
-        for name in crate::official_bridge::READ_ALLOWLIST {
+        for name in crate::official_bridge::READ_ALLOWLIST
+            .into_iter()
+            .chain(crate::official_bridge::WRITE_ALLOWLIST)
+        {
             assert_eq!(toolset_of(name), Some(Toolset::Official), "{name}");
         }
-        assert_eq!(toolset_of("ads_pixel_event_delete"), None);
+        for name in crate::official_bridge::NEVER_FORWARD {
+            assert_eq!(toolset_of(name), None, "{name}");
+        }
     }
 }

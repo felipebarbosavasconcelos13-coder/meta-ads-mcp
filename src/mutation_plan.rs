@@ -14,7 +14,11 @@ use serde_json::{Map, Value};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    bounded_json::{credential_key, credential_value, request_control_key},
+    bounded_json::{
+        AD_PARTNERSHIP_AD_CODE_PATH, CREATIVE_PARTNERSHIP_AD_CODE_PATH, credential_key,
+        credential_value, partnership_ad_code, partnership_ad_code_descend,
+        partnership_ad_code_field, request_control_key,
+    },
     error::{GraphError, PublicError, ToolResponse},
     graph::GraphClient,
     meta_ids::{ad_account, numeric_owned},
@@ -45,8 +49,8 @@ const MAX_PREVIEW_PATH_CHARS: usize = 256;
 const MAX_PREVIEW_STRING_CHARS: usize = 128;
 const EXECUTION_OPTIONS: &str = "[\"validate_only\"]";
 
-// v26.0 AdAccount.create_custom_audience codegen. The generated WhatsApp field remains in the
-// source-of-truth list, but the server-wide no-WhatsApp policy rejects it before this allowlist.
+// v26.0 AdAccount.create_custom_audience codegen. The generated WhatsApp Business account field
+// remains in the source-of-truth list, but `whatsapp_business_key` rejects it before this allowlist.
 const CUSTOM_AUDIENCE_CREATE_FIELDS: &[&str] = &[
     "allowed_domains",
     "associated_audience_id",
@@ -772,7 +776,15 @@ fn prepare_write(
     {
         return Err(invalid("status must be a string Graph enum value"));
     }
-    validate_dynamic_fields(&fields)?;
+    // Only ad-creative payloads may carry Meta's partnership ad code, and only
+    // at the full path: top-level `branded_content` on a creative, or
+    // `creative.branded_content` (the inline creative spec) on an ad.
+    let ad_code_path = match resource_type {
+        MutationResourceType::AdCreative => Some(CREATIVE_PARTNERSHIP_AD_CODE_PATH),
+        MutationResourceType::Ad => Some(AD_PARTNERSHIP_AD_CODE_PATH),
+        _ => None,
+    };
+    validate_dynamic_fields(&fields, ad_code_path)?;
     validate_resource_fields(resource_type, action, &fields)?;
 
     if action == MutationActionKind::Create
@@ -805,7 +817,7 @@ fn prepare_write(
     }
 
     // Revalidate the server-injected PAUSED node and all final sizing limits.
-    validate_dynamic_fields(&fields)?;
+    validate_dynamic_fields(&fields, ad_code_path)?;
     let account = ad_account(&account_id)
         .ok_or_else(|| invalid("ad_account_id must be a numeric Meta account ID"))?;
     let endpoint = match action {
@@ -997,7 +1009,10 @@ fn validate_reach_frequency_action(fields: &Map<String, Value>) -> Result<(), Pu
     Ok(())
 }
 
-fn validate_dynamic_fields(fields: &Map<String, Value>) -> Result<(), PublicError> {
+fn validate_dynamic_fields(
+    fields: &Map<String, Value>,
+    ad_code_path: Option<&'static [&'static str]>,
+) -> Result<(), PublicError> {
     if fields.len() > MAX_FORM_PAIRS {
         return Err(invalid("fields exceeds the 64-pair request limit"));
     }
@@ -1007,13 +1022,22 @@ fn validate_dynamic_fields(fields: &Map<String, Value>) -> Result<(), PublicErro
         return Err(invalid("fields exceeds the 64 KiB serialized limit"));
     }
     let mut nodes = 1_usize;
-    validate_object(fields, 0, &mut nodes)
+    let context = FieldContext { ad_code_path };
+    validate_object(fields, 0, &mut nodes, context)
+}
+
+#[derive(Clone, Copy)]
+struct FieldContext {
+    /// Remaining path to the only `branded_content` object that may hold the
+    /// partnership ad code; `None` once the walk left that exact path.
+    ad_code_path: Option<&'static [&'static str]>,
 }
 
 fn validate_object(
     object: &Map<String, Value>,
     depth: usize,
     nodes: &mut usize,
+    context: FieldContext,
 ) -> Result<(), PublicError> {
     if depth > MAX_JSON_DEPTH || object.len() > MAX_OBJECT_KEYS {
         return Err(invalid("fields exceeds the JSON depth or object-key limit"));
@@ -1038,27 +1062,49 @@ fn validate_object(
                 "execution_options is server-owned and cannot be supplied",
             ));
         }
-        if credential_key(key) || whatsapp_text(key) {
-            return Err(invalid("credentials and WhatsApp fields are not accepted"));
+        let partnership_ad_code_key = partnership_ad_code_field(context.ad_code_path, key);
+        if partnership_ad_code_key
+            && !value
+                .as_str()
+                .is_some_and(|code| partnership_ad_code(code).is_some())
+        {
+            return Err(invalid(
+                "branded_content.instagram_boost_post_access_token must be a partnership ad code",
+            ));
         }
-        validate_value(value, depth + 1, nodes)?;
+        if (credential_key(key) && !partnership_ad_code_key) || whatsapp_business_key(key) {
+            return Err(invalid(
+                "credentials and WhatsApp Business account fields are not accepted",
+            ));
+        }
+        let child = FieldContext {
+            ad_code_path: partnership_ad_code_descend(context.ad_code_path, key),
+        };
+        validate_value(value, depth + 1, nodes, child)?;
     }
     Ok(())
 }
 
-fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), PublicError> {
+fn validate_value(
+    value: &Value,
+    depth: usize,
+    nodes: &mut usize,
+    context: FieldContext,
+) -> Result<(), PublicError> {
     *nodes = nodes.saturating_add(1);
     if *nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH {
         return Err(invalid("fields exceeds the 8-depth or 1,024-node limit"));
     }
     match value {
-        Value::Object(object) => validate_object(object, depth, nodes),
+        Value::Object(object) => validate_object(object, depth, nodes, context),
         Value::Array(items) => {
             if items.len() > MAX_ARRAY_ITEMS {
                 return Err(invalid("a fields array exceeds 256 items"));
             }
             for item in items {
-                validate_value(item, depth + 1, nodes)?;
+                // Array items leave the exact path, so the ad-code exception never applies.
+                let item_context = FieldContext { ad_code_path: None };
+                validate_value(item, depth + 1, nodes, item_context)?;
             }
             Ok(())
         }
@@ -1070,11 +1116,8 @@ fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), 
                 || (text.len() >= 40
                     && text.starts_with("EAA")
                     && text.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-                || whatsapp_text(text)
             {
-                return Err(invalid(
-                    "credentials and WhatsApp-specific values are not accepted",
-                ));
+                return Err(invalid("credential-like values are not accepted"));
             }
             Ok(())
         }
@@ -1082,12 +1125,14 @@ fn validate_value(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), 
     }
 }
 
-pub(crate) fn whatsapp_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("whatsapp")
-        || lower.contains("whats_app")
+/// WhatsApp ad destinations, call-to-action types and links are supported.
+/// WhatsApp Business account administration fields (such as
+/// `whats_app_business_phone_number_id`) stay out of scope.
+pub(crate) fn whatsapp_business_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("whats_app")
         || lower.contains("whats-app")
-        || lower.contains("wa.me/")
+        || lower.contains("whatsapp_business")
 }
 
 fn form_from_fields(fields: &Map<String, Value>) -> Result<Vec<(String, String)>, PublicError> {
@@ -1929,13 +1974,156 @@ mod tests {
     }
 
     #[test]
-    fn nested_credentials_whatsapp_and_bounds_are_rejected() {
+    fn whatsapp_ad_destinations_ctas_and_links_are_accepted() {
+        assert!(super::whatsapp_business_key(
+            "whats_app_business_phone_number_id"
+        ));
+        assert!(super::whatsapp_business_key("whatsapp_business_account_id"));
+        assert!(!super::whatsapp_business_key("whatsapp_phone_number"));
+        assert!(
+            prepare_plan(create(
+                MutationResourceType::AdSet,
+                json!({
+                    "name": "Click to WhatsApp",
+                    "destination_type": "WHATSAPP",
+                    "promoted_object": {"page_id": "1", "whatsapp_phone_number": "+5511999999999"},
+                }),
+            ))
+            .is_ok()
+        );
+        assert!(
+            prepare_plan(create(
+                MutationResourceType::AdCreative,
+                json!({
+                    "name": "WhatsApp creative",
+                    "object_story_spec": {
+                        "page_id": "1",
+                        "link_data": {
+                            "link": "https://api.whatsapp.com/send",
+                            "message": "Fale conosco no WhatsApp: https://wa.me/5511999999999",
+                            "call_to_action": {
+                                "type": "WHATSAPP_MESSAGE",
+                                "value": {"app_destination": "WHATSAPP"}
+                            }
+                        }
+                    }
+                }),
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn partnership_ad_code_is_accepted_only_in_creative_branded_content() {
+        let creative = json!({
+            "name": "Partnership ad code",
+            "object_id": "1",
+            "branded_content": {
+                "instagram_boost_post_access_token": "17841400000000000",
+                "ad_format": 1
+            },
+            "instagram_branded_content": {"sponsor_id": "2"}
+        });
+        let plan = prepare_plan(create(MutationResourceType::AdCreative, creative)).unwrap();
+        assert!(
+            plan.request
+                .form
+                .iter()
+                .any(|(key, value)| key == "branded_content"
+                    && value
+                        .contains("\"instagram_boost_post_access_token\":\"17841400000000000\""))
+        );
+        let preview = serde_json::to_string(&plan.summary).unwrap();
+        assert!(!preview.contains("17841400000000000"));
+
+        let inline_ad = json!({
+            "name": "Partnership ad",
+            "adset_id": "3",
+            "creative": {
+                "object_id": "1",
+                "branded_content": {"instagram_boost_post_access_token": "AbC-12_x"}
+            }
+        });
+        assert!(prepare_plan(create(MutationResourceType::Ad, inline_ad)).is_ok());
+
+        for (resource_type, fields) in [
+            (
+                MutationResourceType::Campaign,
+                json!({"branded_content": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"instagram_boost_post_access_token": "123"}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"object_story_spec": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"object_story_spec": {"branded_content": {"instagram_boost_post_access_token": "123"}}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"creative": {"branded_content": {"instagram_boost_post_access_token": "123"}}}),
+            ),
+            (
+                MutationResourceType::Ad,
+                json!({"name": "a", "adset_id": "3", "branded_content": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::Ad,
+                json!({"name": "a", "adset_id": "3", "creative": {"object_story_spec": {"branded_content": {"instagram_boost_post_access_token": "123"}}}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": format!("IGQV{}", "x".repeat(40))}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": "IGAAshort"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": [{"instagram_boost_post_access_token": "123"}]}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": format!("EAA{}", "x".repeat(40))}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": "token=abc"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": 123}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": "{\"instagram_boost_post_access_token\":\"123\"}"}),
+            ),
+        ] {
+            assert!(
+                prepare_plan(create(resource_type, fields.clone())).is_err(),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_credentials_whatsapp_business_keys_and_bounds_are_rejected() {
         for fields in [
             json!({"targeting": {"access_token": "secret"}}),
             json!({"targeting": {"refresh_token": "secret"}}),
             json!({"targeting": {"provider_secret": "secret"}}),
             json!({"targeting": {"provider_api_key": "secret"}}),
-            json!({"creative": {"url": "https://wa.me/123"}}),
+            json!({"creative": {"whats_app_business_phone_number_id": "1"}}),
+            json!({"promoted_object": {"whatsapp_business_account_id": "1"}}),
             json!({"creative": {"caption": "EAA0000000000000000000000000000000000000"}}),
             json!({"creative": {"caption": "token=secret"}}),
             json!({"creative": {"caption": "api_key=secret"}}),

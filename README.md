@@ -7,7 +7,7 @@
 Manage Facebook, Instagram, and Threads ads from Claude Code, Codex, or another MCP-compatible assistant.
 
 We built this for fast startup, low memory use, and broad advertising coverage in one local server.
-**131 tools** cover campaigns, reporting, lead forms, catalogs, audiences, and more, with compact
+**136 tools** cover campaigns, reporting, lead forms, catalogs, audiences, and more, with compact
 responses and safeguards for sensitive changes. Related actions share tools to keep the list manageable.
 
 It runs as a single executable with no Python environment to maintain and uses Meta Marketing API v27.
@@ -19,8 +19,8 @@ Please [report any issues](https://github.com/EfrainTorres/armavita-meta-ads-mcp
 
 | Area | Capabilities |
 | --- | --- |
-| Ads | Campaigns, ad sets, creatives, previews, budgets, schedules, and delivery checks |
-| Reporting | Insights, filters, attribution settings, breakdowns, async reports, and change history |
+| Ads | Campaigns, ad sets, creatives, one-step Instagram post boosting, previews, budgets, schedules, delivery issues, and opportunity score |
+| Reporting | Insights, filters, attribution settings, breakdowns, async reports, performance trends, and change history |
 | Leads | Create and archive Instant Forms, retrieve submissions, test leads, and manage webhook subscriptions |
 | Audiences | Custom, engagement, website and lookalike audiences, idempotent audience sets, audience health audit, saved-audience lookup, targeting, uploads, and sharing |
 | Automation | Rules, A/B studies, value rules, and recommendations |
@@ -35,7 +35,10 @@ It also bridges **24 read-only tools** from Meta's official Ads MCP (`https://mc
 that have no native equivalent: opportunity score, benchmarks, anomalies, advertiser context,
 help articles, catalog and pixel diagnostics, and lift-test reads. They use the same
 `META_ACCESS_TOKEN` (it needs the `ads_mcp_management` scope); set `META_ADS_OFFICIAL_MCP=off` to
-turn the bridge off. [Official MCP bridge](docs/SETUP.md#official-meta-mcp-bridge).
+turn the bridge off. `META_ADS_OFFICIAL_WRITES=on` also bridges 10 official write tools (lift
+tests, Instagram boosts, pixel events and parameters, catalog video templates); they need the same
+explicit acknowledgements as local writes and are never retried.
+[Official MCP bridge](docs/SETUP.md#official-meta-mcp-bridge).
 
 ## Why we rebuilt it in Rust
 
@@ -104,8 +107,9 @@ Claude Code can use the included [`.mcp.json`](.mcp.json). For Codex, use the
 Keep write approvals enabled in your MCP client. Review mutation plans before applying them;
 deletes require an explicit acknowledgement. The server never automatically retries a write.
 
-Local uploads are off by default. Set `META_MEDIA_ROOT` to a folder you control to enable them.
-See [security guidance](SECURITY.md) for details.
+Local file uploads are off by default. Set `META_MEDIA_ROOT` to a folder you control to enable
+them; public HTTPS URL uploads for ad images and videos work without `META_MEDIA_ROOT`.
+See [setup](docs/SETUP.md#media-uploads) and [security guidance](SECURITY.md) for details.
 
 Coming from the Python version? Some tool names, inputs, and results have changed.
 Read the [migration guide](docs/MIGRATION.md) before switching.
