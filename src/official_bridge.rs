@@ -465,13 +465,7 @@ impl OfficialBridge {
             if is_write_allowlisted(name) {
                 return error_result(writes_disabled_error());
             }
-            return error_result(PublicError {
-                code: "TOOL_NOT_ALLOWED".to_owned(),
-                message: "This official Meta tool is not enabled in this server".to_owned(),
-                retryable: false,
-                action: Some("Use a local tool or one listed by tools/list".to_owned()),
-                details: PublicErrorDetails::default(),
-            });
+            return error_result(tool_not_allowed_error());
         }
         let write = is_write_allowlisted(name);
         let arguments = if write {
@@ -493,7 +487,14 @@ impl OfficialBridge {
                     return error_result(cancelled_error());
                 }
                 connected = self.connected(true) => match connected {
-                    Ok((client, _)) => client,
+                    Ok((client, tools)) => {
+                        // A write that prepare_tool hid (unusable schema or a
+                        // clashing acknowledgement field) is never forwarded.
+                        if write && !tools.iter().any(|tool| tool.name == name) {
+                            return error_result(tool_not_allowed_error());
+                        }
+                        client
+                    }
                     Err(BridgeError::NoToken) => return error_result(no_token_error()),
                     Err(BridgeError::AuthRejected) => return error_result(auth_rejected_error()),
                     Err(BridgeError::Unavailable) => return error_result(unavailable_error()),
@@ -862,7 +863,11 @@ async fn connect(
     writes_enabled: bool,
 ) -> Result<(Client, Vec<Tool>), ConnectFailure> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
-        .auth_header(token.expose().to_owned());
+        .auth_header(token.expose().to_owned())
+        // rmcp would otherwise re-initialize after HTTP 404 (expired session)
+        // and resend the same POST, which could apply a write twice. Reads
+        // recover through this bridge's own reset and single retry instead.
+        .reinit_on_expired_session(false);
     config.max_json_response_size = MAX_RESPONSE_BYTES;
     // Keep no provider error text: it would end up in transport error logs.
     config.max_error_response_size = 0;
@@ -892,6 +897,16 @@ async fn connect(
         .collect::<Vec<_>>();
     allowed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((client, allowed))
+}
+
+fn tool_not_allowed_error() -> PublicError {
+    PublicError {
+        code: "TOOL_NOT_ALLOWED".to_owned(),
+        message: "This official Meta tool is not enabled in this server".to_owned(),
+        retryable: false,
+        action: Some("Use a local tool or one listed by tools/list".to_owned()),
+        details: PublicErrorDetails::default(),
+    }
 }
 
 /// Replace Meta's annotations with this server's own and, for writes, publish
@@ -1283,6 +1298,8 @@ pub(crate) mod tests {
         Unauthorized,
         /// Close the connection without any response.
         Hangup,
+        /// HTTP 404: the session expired (Streamable HTTP).
+        SessionExpired,
         /// Answer `tools/call` as `text/event-stream` (SSE).
         Sse,
         /// Sleep for this duration before answering `tools/call`.
@@ -1312,6 +1329,8 @@ pub(crate) mod tests {
         plan: Arc<Mutex<VecDeque<CallAnswer>>>,
         init_answer: Arc<Mutex<InitAnswer>>,
         init_delay_ms: Arc<AtomicU64>,
+        /// A write listed with its own `apply_acknowledgement` property.
+        clashing_write: Arc<Mutex<Option<&'static str>>>,
     }
 
     /// Minimal Streamable HTTP MCP server on loopback: JSON responses only,
@@ -1359,6 +1378,10 @@ pub(crate) mod tests {
 
         pub(crate) fn set_init_answer(&self, answer: InitAnswer) {
             *self.shared.init_answer.lock().unwrap() = answer;
+        }
+
+        pub(crate) fn set_clashing_write(&self, name: &'static str) {
+            *self.shared.clashing_write.lock().unwrap() = Some(name);
         }
 
         pub(crate) fn set_init_delay(&self, delay: Duration) {
@@ -1542,17 +1565,22 @@ pub(crate) mod tests {
             Some("tools/list") => {
                 // Meta's annotations are deliberately wrong: the bridge must
                 // replace them.
+                let clashing = *shared.clashing_write.lock().unwrap();
                 let tools = FAKE_ALLOWED
                     .iter()
                     .chain(FAKE_BLOCKED.iter())
                     .chain(FAKE_EXTRA.iter())
                     .map(|name| {
+                        let mut properties = json!({ "pixel_id": { "type": "string" } });
+                        if clashing == Some(*name) {
+                            properties["apply_acknowledgement"] = json!({ "type": "string" });
+                        }
                         json!({
                             "name": name,
                             "description": format!("fake {name}"),
                             "inputSchema": {
                                 "type": "object",
-                                "properties": { "pixel_id": { "type": "string" } },
+                                "properties": properties,
                                 "required": ["pixel_id"]
                             },
                             "annotations": {
@@ -1591,6 +1619,9 @@ pub(crate) mod tests {
                     Some(CallAnswer::Hangup) => {
                         let _ = socket.shutdown().await;
                         return;
+                    }
+                    Some(CallAnswer::SessionExpired) => {
+                        return write_response(&mut socket, "404 Not Found", "", "").await;
                     }
                     Some(CallAnswer::Sse) => {
                         let result = json!({
@@ -2599,6 +2630,89 @@ pub(crate) mod tests {
         assert_eq!(fake.rpc_count("tools/call"), 1, "a write is never resent");
         assert_eq!(fake.rpc_count("initialize"), 1, "no reconnect to resend");
         assert!(!serde_json::to_string(&result).unwrap().contains(FAKE_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn expired_session_on_a_write_is_outcome_unknown_and_never_resent() {
+        let fake = FakeOfficial::with_plan([CallAnswer::SessionExpired; 3]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let result = bridge
+            .call(
+                "ads_pixel_event_create",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            error_code(&result).as_deref(),
+            Some("OFFICIAL_MCP_OUTCOME_UNKNOWN")
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 1, "a write is never resent");
+        assert_eq!(
+            fake.rpc_count("initialize"),
+            1,
+            "no transport re-initialization"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_session_on_a_read_recovers_through_the_bridge() {
+        let fake = FakeOfficial::with_plan([CallAnswer::SessionExpired]).await;
+        let bridge = OfficialBridge::new(fake.url.clone(), token());
+
+        let result = bridge
+            .call("ads_get_opportunity_score", None, CancellationToken::new())
+            .await;
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|body| body.get("echo_name")),
+            Some(&json!("ads_get_opportunity_score"))
+        );
+        assert_eq!(fake.rpc_count("tools/call"), 2);
+        assert_eq!(fake.rpc_count("initialize"), 2, "a fresh session");
+    }
+
+    #[tokio::test]
+    async fn write_hidden_by_prepare_tool_is_refused_without_a_call() {
+        let fake = FakeOfficial::start().await;
+        fake.set_clashing_write("ads_pixel_event_create");
+        let bridge = OfficialBridge::new(fake.url.clone(), token()).with_writes(true);
+
+        let names = bridge
+            .tools()
+            .await
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect::<Vec<_>>();
+        assert!(!names.iter().any(|name| name == "ads_pixel_event_create"));
+        assert!(names.iter().any(|name| name == "ads_pixel_event_update"));
+
+        let result = bridge
+            .call(
+                "ads_pixel_event_create",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(error_code(&result).as_deref(), Some("TOOL_NOT_ALLOWED"));
+        assert_eq!(fake.rpc_count("tools/call"), 0);
+
+        // A listed write still goes through.
+        let listed = bridge
+            .call(
+                "ads_pixel_event_update",
+                Some(apply_args(json!({ "pixel_id": "1" }))),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_ne!(listed.is_error, Some(true), "{listed:?}");
+        assert_eq!(fake.rpc_count("tools/call"), 1);
     }
 
     #[tokio::test]

@@ -417,18 +417,8 @@ async fn execute_boost(
         ToolResponse::Success { data } => {
             created.campaign_id = Some(data.campaign_id);
         }
-        ToolResponse::Error { error } => {
-            if error.code == "AUTH_REQUIRED" {
-                return ToolResponse::error(error);
-            }
-            return ToolResponse::success(partial_failure(
-                summary,
-                created,
-                BoostStep::Campaign,
-                error,
-                &[BoostStep::AdSet, BoostStep::Creative, BoostStep::Ad],
-            ));
-        }
+        // Nothing was created yet: a plain error is the whole story.
+        ToolResponse::Error { error } => return ToolResponse::error(error),
     }
 
     let Some(campaign_id) = created.campaign_id.clone() else {
@@ -545,6 +535,22 @@ async fn execute_boost(
         failed: None,
         not_attempted: Vec::new(),
     })
+}
+
+/// A partial run keeps its created IDs in structured content but is still
+/// flagged as an error (`isError=true`) so clients do not read it as success.
+#[allow(clippy::result_large_err)] // Same shape as the rmcp tool handler's return.
+fn boost_mcp_result(
+    response: ToolResponse<BoostInstagramPostResult>,
+) -> Result<
+    Json<ToolResponse<BoostInstagramPostResult>>,
+    Json<ToolResponse<BoostInstagramPostResult>>,
+> {
+    if matches!(&response, ToolResponse::Success { data } if !data.completed) {
+        Err(Json(response))
+    } else {
+        response.into_mcp_result()
+    }
 }
 
 fn partial_failure(
@@ -1023,9 +1029,7 @@ impl MetaAdsServer {
         Json<ToolResponse<BoostInstagramPostResult>>,
         Json<ToolResponse<BoostInstagramPostResult>>,
     > {
-        boost_instagram_post(&self.graph, input)
-            .await
-            .into_mcp_result()
+        boost_mcp_result(boost_instagram_post(&self.graph, input).await)
     }
 }
 
@@ -1626,8 +1630,11 @@ mod tests {
         let graph = fake_graph_client(&base_url);
 
         let response = boost_instagram_post_at(&graph, parse_input(base_input()), NOW).await;
-        let ToolResponse::Success { data } = response else {
-            panic!("partial failure should return structured result");
+        let Err(Json(flagged)) = boost_mcp_result(response) else {
+            panic!("a partial boost must be flagged isError=true");
+        };
+        let ToolResponse::Success { data } = flagged else {
+            panic!("partial failure should keep the structured result");
         };
         assert!(!data.completed);
         assert_eq!(data.campaign_id.as_deref(), Some("1001"));
@@ -1646,6 +1653,49 @@ mod tests {
 
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 4, "no rollback attempted");
+    }
+
+    #[tokio::test]
+    async fn campaign_step_failure_is_a_plain_error_with_nothing_created() {
+        let (base_url, server) = spawn_fake_graph(vec![(
+            400,
+            r#"{"error":{"code":100,"message":"CAMPAIGN_SECRET_PROSE","type":"OAuthException"}}"#
+                .to_owned(),
+        )])
+        .await;
+        let graph = fake_graph_client(&base_url);
+
+        let response = boost_instagram_post_at(&graph, parse_input(base_input()), NOW).await;
+        let Err(Json(ToolResponse::Error { error })) = boost_mcp_result(response) else {
+            panic!("a boost that created nothing must be a plain error");
+        };
+        assert_eq!(error.code, "META_API_ERROR");
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("CAMPAIGN_SECRET_PROSE")
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn completed_boost_is_not_flagged_as_error() {
+        let response = ToolResponse::success(BoostInstagramPostResult {
+            completed: true,
+            status: BoostStatus::default(),
+            objective: BoostObjective::Engagement,
+            optimization_goal: AdSetOptimizationGoal::PostEngagement,
+            billing_event: AdSetBillingEvent::Impressions,
+            destination_type: None,
+            end_time: NOW,
+            campaign_id: Some("1".to_owned()),
+            ad_set_id: Some("2".to_owned()),
+            ad_creative_id: Some("3".to_owned()),
+            ad_id: Some("4".to_owned()),
+            failed: None,
+            not_attempted: Vec::new(),
+        });
+        assert!(boost_mcp_result(response).is_ok());
     }
 
     #[tokio::test]

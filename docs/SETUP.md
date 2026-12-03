@@ -253,9 +253,11 @@ More `create_ad_creative` kinds (Graph v27):
   `identity_display` (`BOTH`, `FIRST_ONLY`, `AUTOMATIC`). Partnership needs `page_id`.
 - **`partnership_ad_code`:** a partnership ad from the code a creator shares in Instagram:
   `page_id`, `ad_code` and `partnership`. The code is sent only as Meta's
-  `branded_content.instagram_boost_post_access_token`; that exact key, under `branded_content`, is
-  the only credential-shaped key accepted, and only on creatives (also in `build_mutation_plan`
-  for `ad_creative` and inline `ad` creatives). Previews redact it. A Meta access token is refused.
+  `branded_content.instagram_boost_post_access_token`; that exact key is the only credential-shaped
+  key accepted, and only at its full path (also in `build_mutation_plan`: top-level
+  `branded_content` for `ad_creative`, `creative.branded_content` for an inline `ad` creative;
+  anywhere else, such as `object_story_spec.branded_content`, it is refused). Previews redact it.
+  A Meta (`EAA...`) or Instagram (`IGAA`, `IGQV`, `IGQW`) access token is refused.
 - **`placement_customized`:** Placement Asset Customization. `media` holds 2 to 10 images or 2 to 10
   videos; each asset lists its `placements` (`publisher_platforms` plus the positions of every
   selected platform), for example a 1:1 video for `feed`/`stream` and a 9:16 video for
@@ -264,8 +266,14 @@ More `create_ad_creative` kinds (Graph v27):
   supports this with existing posts through the API.
 - **`multi_media`:** Meta's multi-media ads (`media_sourcing_spec`): 2 to 10 distinct images and
   videos, the first being the primary media. Each item can exclude placements per platform
-  (`placement_customizations`) and set its own `destination_url`; global `primary_texts`,
-  `headlines` and `descriptions` are tested across them. A video first needs `call_to_action`.
+  (`placement_customizations`) and set its own `destination_url`; global `primary_texts` and
+  `headlines` (at least one of each; the first of each is also the primary media's text and
+  headline) and `descriptions` are tested across them. Video thumbnails are sent with
+  `thumbnail_source=custom`. A video first needs `call_to_action`.
+
+Messaging buttons (`WHATSAPP_MESSAGE`, `MESSAGE_PAGE`, `INSTAGRAM_MESSAGE`, or any button with
+`app_destination`) inside `link_data`/`video_data` send only `{"app_destination": ...}` as the
+button value; the link stays in `link_data.link`.
 
 Validate each of these kinds with `build_mutation_plan` (validate_only) before its first live use.
 

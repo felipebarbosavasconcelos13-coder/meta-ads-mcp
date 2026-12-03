@@ -15,8 +15,9 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     bounded_json::{
-        credential_key, credential_value, partnership_ad_code, partnership_ad_code_field,
-        request_control_key,
+        AD_PARTNERSHIP_AD_CODE_PATH, CREATIVE_PARTNERSHIP_AD_CODE_PATH, credential_key,
+        credential_value, partnership_ad_code, partnership_ad_code_descend,
+        partnership_ad_code_field, request_control_key,
     },
     error::{GraphError, PublicError, ToolResponse},
     graph::GraphClient,
@@ -775,13 +776,15 @@ fn prepare_write(
     {
         return Err(invalid("status must be a string Graph enum value"));
     }
-    // Only ad-creative payloads (a creative, or an ad's inline creative) may carry
-    // Meta's partnership ad code under `branded_content`.
-    let creative_payload = matches!(
-        resource_type,
-        MutationResourceType::AdCreative | MutationResourceType::Ad
-    );
-    validate_dynamic_fields(&fields, creative_payload)?;
+    // Only ad-creative payloads may carry Meta's partnership ad code, and only
+    // at the full path: top-level `branded_content` on a creative, or
+    // `creative.branded_content` (the inline creative spec) on an ad.
+    let ad_code_path = match resource_type {
+        MutationResourceType::AdCreative => Some(CREATIVE_PARTNERSHIP_AD_CODE_PATH),
+        MutationResourceType::Ad => Some(AD_PARTNERSHIP_AD_CODE_PATH),
+        _ => None,
+    };
+    validate_dynamic_fields(&fields, ad_code_path)?;
     validate_resource_fields(resource_type, action, &fields)?;
 
     if action == MutationActionKind::Create
@@ -814,7 +817,7 @@ fn prepare_write(
     }
 
     // Revalidate the server-injected PAUSED node and all final sizing limits.
-    validate_dynamic_fields(&fields, creative_payload)?;
+    validate_dynamic_fields(&fields, ad_code_path)?;
     let account = ad_account(&account_id)
         .ok_or_else(|| invalid("ad_account_id must be a numeric Meta account ID"))?;
     let endpoint = match action {
@@ -1008,7 +1011,7 @@ fn validate_reach_frequency_action(fields: &Map<String, Value>) -> Result<(), Pu
 
 fn validate_dynamic_fields(
     fields: &Map<String, Value>,
-    creative_payload: bool,
+    ad_code_path: Option<&'static [&'static str]>,
 ) -> Result<(), PublicError> {
     if fields.len() > MAX_FORM_PAIRS {
         return Err(invalid("fields exceeds the 64-pair request limit"));
@@ -1019,24 +1022,22 @@ fn validate_dynamic_fields(
         return Err(invalid("fields exceeds the 64 KiB serialized limit"));
     }
     let mut nodes = 1_usize;
-    let context = FieldContext {
-        parent: None,
-        creative_payload,
-    };
+    let context = FieldContext { ad_code_path };
     validate_object(fields, 0, &mut nodes, context)
 }
 
 #[derive(Clone, Copy)]
-struct FieldContext<'a> {
-    parent: Option<&'a str>,
-    creative_payload: bool,
+struct FieldContext {
+    /// Remaining path to the only `branded_content` object that may hold the
+    /// partnership ad code; `None` once the walk left that exact path.
+    ad_code_path: Option<&'static [&'static str]>,
 }
 
 fn validate_object(
     object: &Map<String, Value>,
     depth: usize,
     nodes: &mut usize,
-    context: FieldContext<'_>,
+    context: FieldContext,
 ) -> Result<(), PublicError> {
     if depth > MAX_JSON_DEPTH || object.len() > MAX_OBJECT_KEYS {
         return Err(invalid("fields exceeds the JSON depth or object-key limit"));
@@ -1061,8 +1062,7 @@ fn validate_object(
                 "execution_options is server-owned and cannot be supplied",
             ));
         }
-        let partnership_ad_code_key =
-            context.creative_payload && partnership_ad_code_field(context.parent, key);
+        let partnership_ad_code_key = partnership_ad_code_field(context.ad_code_path, key);
         if partnership_ad_code_key
             && !value
                 .as_str()
@@ -1078,8 +1078,7 @@ fn validate_object(
             ));
         }
         let child = FieldContext {
-            parent: Some(key),
-            creative_payload: context.creative_payload,
+            ad_code_path: partnership_ad_code_descend(context.ad_code_path, key),
         };
         validate_value(value, depth + 1, nodes, child)?;
     }
@@ -1090,7 +1089,7 @@ fn validate_value(
     value: &Value,
     depth: usize,
     nodes: &mut usize,
-    context: FieldContext<'_>,
+    context: FieldContext,
 ) -> Result<(), PublicError> {
     *nodes = nodes.saturating_add(1);
     if *nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH {
@@ -1103,11 +1102,8 @@ fn validate_value(
                 return Err(invalid("a fields array exceeds 256 items"));
             }
             for item in items {
-                // Array items have no named parent, so the ad-code exception never applies.
-                let item_context = FieldContext {
-                    parent: None,
-                    creative_payload: context.creative_payload,
-                };
+                // Array items leave the exact path, so the ad-code exception never applies.
+                let item_context = FieldContext { ad_code_path: None };
                 validate_value(item, depth + 1, nodes, item_context)?;
             }
             Ok(())
@@ -2062,6 +2058,30 @@ mod tests {
             (
                 MutationResourceType::AdCreative,
                 json!({"object_story_spec": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"object_story_spec": {"branded_content": {"instagram_boost_post_access_token": "123"}}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"creative": {"branded_content": {"instagram_boost_post_access_token": "123"}}}),
+            ),
+            (
+                MutationResourceType::Ad,
+                json!({"name": "a", "adset_id": "3", "branded_content": {"instagram_boost_post_access_token": "123"}}),
+            ),
+            (
+                MutationResourceType::Ad,
+                json!({"name": "a", "adset_id": "3", "creative": {"object_story_spec": {"branded_content": {"instagram_boost_post_access_token": "123"}}}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": format!("IGQV{}", "x".repeat(40))}}),
+            ),
+            (
+                MutationResourceType::AdCreative,
+                json!({"branded_content": {"instagram_boost_post_access_token": "IGAAshort"}}),
             ),
             (
                 MutationResourceType::AdCreative,

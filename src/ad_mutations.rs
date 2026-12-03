@@ -419,12 +419,13 @@ pub enum AdCreativeContent {
         display_link: Option<String>,
         #[schemars(length(min = 2, max = 10))]
         media: Vec<MultiMediaAsset>,
-        /// Global primary texts tested across the media.
-        #[serde(default)]
-        #[schemars(default, length(max = 5), inner(length(min = 1, max = 2000)))]
+        /// Global primary texts tested across the media; the first is also the
+        /// primary media's text (`message`).
+        #[schemars(length(min = 1, max = 5), inner(length(min = 1, max = 2000)))]
         primary_texts: Vec<String>,
-        #[serde(default)]
-        #[schemars(default, length(max = 5), inner(length(min = 1, max = 255)))]
+        /// Global headlines; the first is also the primary media's headline
+        /// (`link_data.name` or `video_data.title`).
+        #[schemars(length(min = 1, max = 5), inner(length(min = 1, max = 255)))]
         headlines: Vec<String>,
         #[serde(default)]
         #[schemars(default, length(max = 5), inner(length(min = 1, max = 1000)))]
@@ -677,7 +678,7 @@ pub enum MultiMediaAsset {
     Video {
         #[schemars(length(min = 1, max = 64), regex(pattern = "^[0-9]{1,64}$"))]
         video_id: String,
-        /// HTTPS thumbnail URL for this video.
+        /// HTTPS thumbnail URL for this video (sent with `thumbnail_source=custom`).
         #[schemars(length(min = 1, max = 4096), url)]
         thumbnail_url: String,
         /// Placements where this video must not run.
@@ -2323,7 +2324,9 @@ struct MultiMediaInput<'a> {
 
 const MULTI_MEDIA_SOURCE: &str = "multi_media";
 const MULTI_MEDIA_OPT_IN: &str = "opt_in";
-const MULTI_MEDIA_THUMBNAIL_SOURCE: &str = "generated_default";
+/// The caller supplies each video's `thumbnail_url`, so the thumbnail is
+/// `custom` (Meta v27 "Multi-media ads": `generated_default` or `custom`).
+const MULTI_MEDIA_THUMBNAIL_SOURCE: &str = "custom";
 
 /// Build Meta v27 "Multi-media ads": the first item is the primary media in
 /// `object_story_spec` and every item, primary included, is listed in
@@ -2339,6 +2342,25 @@ fn multi_media_specs(
     }
     let link = https_url(input.link_url, "link_url")?;
     let display_link = optional_display_link(input.display_link)?;
+    let titles = normalized_text_assets(
+        input.headlines,
+        1,
+        MAX_TEXT_VARIANTS,
+        MAX_HEADLINE_CHARS,
+        "headlines",
+        false,
+    )?;
+    let bodies = normalized_text_assets(
+        input.primary_texts,
+        1,
+        MAX_TEXT_VARIANTS,
+        MAX_PRIMARY_TEXT_CHARS,
+        "primary_texts",
+        true,
+    )?;
+    // The primary media carries the first variant of each text.
+    let primary_message = bodies.first().map(|body| body.text.clone());
+    let primary_headline = titles.first().map(|title| title.text.clone());
     let mut images = Vec::new();
     let mut videos = Vec::new();
     let mut seen = Vec::with_capacity(input.media.len());
@@ -2387,8 +2409,8 @@ fn multi_media_specs(
                 link: link.clone(),
                 image_hash: Some(normalized_hash(hash)?),
                 picture: None,
-                message: None,
-                name: None,
+                message: primary_message,
+                name: primary_headline,
                 description: None,
                 caption: display_link,
                 call_to_action: raw_call_to_action(input.call_to_action, &link, None)?,
@@ -2417,8 +2439,8 @@ fn multi_media_specs(
                     )?,
                     image_url: Some(https_url(thumbnail_url, "media.thumbnail_url")?),
                     image_hash: None,
-                    message: None,
-                    title: None,
+                    message: primary_message,
+                    title: primary_headline,
                     link_description: None,
                     call_to_action: raw_call_to_action(Some(call_to_action), &link, display_link)?,
                 }),
@@ -2435,22 +2457,8 @@ fn multi_media_specs(
     let sourcing = RawMediaSourcingSpec {
         images,
         videos,
-        titles: normalized_text_assets(
-            input.headlines,
-            0,
-            MAX_TEXT_VARIANTS,
-            MAX_HEADLINE_CHARS,
-            "headlines",
-            false,
-        )?,
-        bodies: normalized_text_assets(
-            input.primary_texts,
-            0,
-            MAX_TEXT_VARIANTS,
-            MAX_PRIMARY_TEXT_CHARS,
-            "primary_texts",
-            true,
-        )?,
+        titles,
+        bodies,
         descriptions: normalized_text_assets(
             input.descriptions,
             0,
@@ -2524,13 +2532,23 @@ fn placement_exclusions(
     Ok(exclusions.to_vec())
 }
 
+/// `call_to_action` inside `link_data` / `video_data`. A messaging button
+/// (`app_destination` set) sends only `{"app_destination": ...}` as its value,
+/// as in Meta's v27 click-to-WhatsApp, Messenger and Instagram Direct guides;
+/// the ad's link stays in `link_data.link`.
 fn raw_call_to_action(
     input: Option<&CreativeCallToAction>,
     link: &str,
     link_caption: Option<String>,
 ) -> Result<Option<RawCallToAction>, PublicError> {
     input
-        .map(|input| call_to_action_with_link(input, Some(link.to_owned()), link_caption))
+        .map(|input| {
+            let mut raw = call_to_action_with_link(input, Some(link.to_owned()), link_caption)?;
+            if raw.value.app_destination.is_some() {
+                raw.value.link = None;
+            }
+            Ok(raw)
+        })
         .transpose()
 }
 
@@ -3746,7 +3764,7 @@ mod tests {
         assert_eq!(
             form_value(&request.form, "object_story_spec"),
             Some(
-                "{\"page_id\":\"2\",\"link_data\":{\"link\":\"https://api.whatsapp.com/send\",\"image_hash\":\"abc\",\"call_to_action\":{\"type\":\"WHATSAPP_MESSAGE\",\"value\":{\"link\":\"https://api.whatsapp.com/send\",\"app_destination\":\"WHATSAPP\"}}}}"
+                "{\"page_id\":\"2\",\"link_data\":{\"link\":\"https://api.whatsapp.com/send\",\"image_hash\":\"abc\",\"call_to_action\":{\"type\":\"WHATSAPP_MESSAGE\",\"value\":{\"app_destination\":\"WHATSAPP\"}}}}"
             )
         );
     }
@@ -3782,8 +3800,8 @@ mod tests {
             let story = story_of(&creative_from(image_with_cta(link, cta)).unwrap());
             let value = &story["link_data"]["call_to_action"];
             assert_eq!(value["type"], kind);
-            assert_eq!(value["value"]["app_destination"], destination);
-            assert_eq!(value["value"]["link"], link);
+            assert_eq!(value["value"], json!({ "app_destination": destination }));
+            assert_eq!(story["link_data"]["link"], link);
         }
         let no_button = story_of(
             &creative_from(image_with_cta(
@@ -4401,6 +4419,8 @@ mod tests {
             json!({"page_id": "2", "link_data": {
                 "link": "https://example.com/",
                 "image_hash": "img1",
+                "message": "Global body",
+                "name": "Headline one",
                 "call_to_action": {"type": "SHOP_NOW", "value": {"link": "https://example.com/"}}
             }})
         );
@@ -4423,7 +4443,7 @@ mod tests {
                     "original_video_id": "300",
                     "source": "multi_media",
                     "opt_in_status": "opt_in",
-                    "thumbnail_source": "generated_default",
+                    "thumbnail_source": "custom",
                     "thumbnail_url": "https://cdn.example/thumb.jpg",
                     "destination_customizations": [{"url": "https://example.com/video"}]
                 }],
@@ -4444,8 +4464,50 @@ mod tests {
         assert_eq!(
             story_of(&video_first)["video_data"],
             json!({"video_id": "300", "image_url": "https://cdn.example/a.jpg",
+                "message": "Global body", "title": "Headline one",
                 "call_to_action": {"type": "LEARN_MORE",
                     "value": {"link": "https://example.com/"}}})
+        );
+    }
+
+    #[test]
+    fn multi_media_requires_a_primary_text_and_a_headline() {
+        let media = json!([
+            {"kind": "image", "hash": "a"},
+            {"kind": "image", "hash": "b"}
+        ]);
+        for field in ["primary_texts", "headlines"] {
+            let mut content = multi_media(media.clone(), None);
+            content[field] = json!([]);
+            assert!(creative_from(content.clone()).is_err(), "{field} empty");
+            content.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<CreateAdCreativeInput>(json!({
+                    "ad_account_id": "1",
+                    "name": "Creative",
+                    "content": content,
+                }))
+                .is_err(),
+                "{field} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_media_messaging_cta_sends_only_the_app_destination() {
+        let request = creative_from(multi_media(
+            json!([
+                {"kind": "image", "hash": "a"},
+                {"kind": "image", "hash": "b"}
+            ]),
+            Some(json!({"button": "WHATSAPP_MESSAGE"})),
+        ))
+        .unwrap();
+        let story = story_of(&request);
+        assert_eq!(story["link_data"]["link"], "https://example.com/");
+        assert_eq!(
+            story["link_data"]["call_to_action"],
+            json!({"type": "WHATSAPP_MESSAGE", "value": {"app_destination": "WHATSAPP"}})
         );
     }
 
