@@ -78,7 +78,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "armavita-meta-ads-mcp {}\n\nUSAGE:\n    armavita-meta-ads-mcp [--transport=stdio]\n    armavita-meta-ads-mcp --login [--app-id ID]\n\nOPTIONS:\n    --transport stdio   Run the local MCP server (default)\n    --login             Complete Meta OAuth and cache the token locally\n    --app-id ID         Override META_APP_ID during login\n    -h, --help          Print help\n    -V, --version       Print version",
+        "armavita-meta-ads-mcp {}\n\nUSAGE:\n    armavita-meta-ads-mcp [--transport=stdio]\n    armavita-meta-ads-mcp --login [--app-id ID]\n\nOPTIONS:\n    --transport stdio   Run the local MCP server (default)\n    --login             Complete Meta OAuth and cache the token locally\n    --app-id ID         Override META_APP_ID during login\n    -h, --help          Print help\n    -V, --version       Print version\n\nENVIRONMENT:\n    META_ADS_OFFICIAL_MCP=off   Disable the read-only bridge to Meta's official MCP\n    META_ADS_OFFICIAL_MCP_URL   Official MCP endpoint (https; http only for loopback)\n    META_ADS_TOOLSETS           Tool groups to expose; a list without official disables the bridge",
         env!("CARGO_PKG_VERSION")
     );
 }

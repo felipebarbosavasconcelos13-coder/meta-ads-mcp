@@ -54,6 +54,8 @@ pub struct MetaConfig {
     pub(crate) appsecret_proof: Option<AppSecret>,
     /// Tool groups to expose; `None` exposes every tool.
     pub(crate) toolsets: Option<std::collections::BTreeSet<crate::toolsets::Toolset>>,
+    /// Official Meta MCP endpoint for the read-only bridge; `None` disables it.
+    pub(crate) official_mcp_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +92,8 @@ impl MetaConfig {
             env::var(crate::toolsets::TOOLSETS_ENV).ok().as_deref(),
         )
         .map_err(ConfigError::Toolsets)?;
+        let official_mcp_url =
+            crate::official_bridge::official_url_from_env().map_err(ConfigError::OfficialMcpUrl)?;
 
         Ok(Self {
             api_base: format!("https://graph.facebook.com/{DEFAULT_GRAPH_API_VERSION}"),
@@ -98,6 +102,7 @@ impl MetaConfig {
             media_root,
             appsecret_proof,
             toolsets,
+            official_mcp_url,
         })
     }
 
@@ -110,7 +115,14 @@ impl MetaConfig {
             media_root: None,
             appsecret_proof: None,
             toolsets: None,
+            official_mcp_url: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_official_mcp(mut self, url: &str) -> Self {
+        self.official_mcp_url = Some(url.to_owned());
+        self
     }
 
     #[cfg(test)]
@@ -173,6 +185,8 @@ pub enum ConfigError {
     AppSecretProof,
     #[error("META_ADS_TOOLSETS names an unknown toolset `{0}`; use all, or a list of: {names}", names = crate::toolsets::toolset_names())]
     Toolsets(String),
+    #[error("{0}")]
+    OfficialMcpUrl(String),
 }
 
 #[cfg(test)]

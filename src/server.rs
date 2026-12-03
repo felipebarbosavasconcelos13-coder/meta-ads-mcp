@@ -106,6 +106,7 @@ use crate::{
         MutationPlanStore, MutationPlanView, apply_mutation_plan, build_mutation_plan,
         discard_mutation_plan, get_mutation_plan,
     },
+    official_bridge::{OfficialBridge, is_allowlisted as is_official_tool},
     pages::{ListPagesInput, PageList, list_pages},
     previews::{AdPreviewList, ListAdPreviewsInput, list_ad_previews},
     reports::{CreateReportInput, PerformanceReport, create_report},
@@ -127,6 +128,8 @@ pub struct MetaAdsServer {
     pub(crate) graph: GraphClient,
     pub(crate) media_root: Option<std::path::PathBuf>,
     plans: MutationPlanStore,
+    /// Read-only proxy to Meta's official MCP server, when enabled.
+    official: Option<OfficialBridge>,
 }
 
 impl MetaAdsServer {
@@ -158,16 +161,44 @@ impl MetaAdsServer {
                 }
             }
         }
+        let official_enabled = config
+            .toolsets
+            .as_ref()
+            .is_none_or(|enabled| enabled.contains(&crate::toolsets::Toolset::Official));
+        let official = config
+            .official_mcp_url
+            .filter(|_| official_enabled)
+            .map(|url| OfficialBridge::new(url, config.access_token.clone()));
         Ok(Self {
             tool_router,
             graph,
             media_root: config.media_root,
             plans: MutationPlanStore::new(),
+            official,
         })
     }
 
+    /// The local tool catalog (without the official bridge's tools).
     pub fn tool_definitions(&self) -> Vec<Tool> {
         self.tool_router.list_all()
+    }
+
+    /// Local tools plus the allowlisted official ones. The second value is
+    /// false when the bridge is enabled but returned nothing, so the list must
+    /// not be cached.
+    async fn all_tools(&self) -> (Vec<Tool>, bool) {
+        let mut tools = self.tool_router.list_all();
+        let Some(official) = &self.official else {
+            return (tools, true);
+        };
+        let remote = official.tools().await;
+        let complete = !remote.is_empty();
+        for tool in remote {
+            if !self.tool_router.has_route(&tool.name) {
+                tools.push(tool);
+            }
+        }
+        (tools, complete)
     }
 }
 
@@ -1636,10 +1667,27 @@ impl ServerHandler for MetaAdsServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(tools_list_result(
-            self.tool_router.list_all(),
-            context.protocol_version(),
-        ))
+        let (tools, complete) = self.all_tools().await;
+        let protocol = context.protocol_version().filter(|_| complete);
+        Ok(tools_list_result(tools, protocol))
+    }
+
+    /// Local tools first; an unknown name on the official allowlist goes to
+    /// the bridge, everything else gets the router's "tool not found".
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if !self.tool_router.has_route(&request.name)
+            && is_official_tool(&request.name)
+            && let Some(official) = &self.official
+        {
+            let result = official.call(&request.name, request.arguments).await;
+            return Ok(rmcp::model::CallToolResponse::Complete(result));
+        }
+        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(context).await
     }
 }
 
@@ -1983,6 +2031,79 @@ mod tests {
             kept, with_schema,
             "older peers must keep every outputSchema"
         );
+    }
+
+    #[tokio::test]
+    async fn official_bridge_adds_allowlisted_remote_tools_to_the_catalog() {
+        use crate::official_bridge::tests::{FAKE_ALLOWED, FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("https://graph.facebook.com/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url),
+        )
+        .unwrap();
+        assert!(server.official.is_some());
+        let local = server.tool_definitions();
+        assert_eq!(local.len(), 131);
+
+        let (tools, complete) = server.all_tools().await;
+        assert!(complete);
+        assert_eq!(tools.len(), 131 + FAKE_ALLOWED.len());
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names[..131],
+            local
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>()[..]
+        );
+        for name in FAKE_ALLOWED {
+            assert!(names.contains(&name), "{name}");
+        }
+        for name in FAKE_BLOCKED {
+            assert!(!names.contains(&name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_official_bridge_keeps_local_tools_and_marks_list_incomplete() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/ads", probe.local_addr().unwrap());
+        drop(probe);
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp(&url),
+        )
+        .unwrap();
+
+        let (tools, complete) = server.all_tools().await;
+        assert!(!complete);
+        assert_eq!(tools.len(), 131);
+    }
+
+    #[test]
+    fn toolsets_without_official_disable_the_bridge() {
+        let config = || {
+            MetaConfig::for_test(
+                "https://graph.facebook.com/v27.0",
+                Some("test-token-1234567890"),
+            )
+            .with_official_mcp("http://127.0.0.1:9/ads")
+        };
+        let insights = MetaAdsServer::new(config().with_toolsets("insights")).unwrap();
+        assert!(insights.official.is_none());
+        let with_official =
+            MetaAdsServer::new(config().with_toolsets("insights,official")).unwrap();
+        assert!(with_official.official.is_some());
+        assert!(MetaAdsServer::new(config()).unwrap().official.is_some());
+        assert!(server().official.is_none(), "for_test keeps the bridge off");
     }
 
     #[test]

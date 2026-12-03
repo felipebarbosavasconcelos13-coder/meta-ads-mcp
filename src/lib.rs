@@ -45,6 +45,7 @@ mod meta_ids;
 mod mutation_plan;
 mod mutation_result;
 mod node_identity;
+mod official_bridge;
 mod pages;
 mod previews;
 mod reports;
