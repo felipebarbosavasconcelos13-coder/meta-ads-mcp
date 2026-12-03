@@ -57,7 +57,9 @@ mod server;
 mod targeting_search;
 mod tool_list_subscribers;
 mod toolsets;
+mod usage_log;
 
 pub use auth::{AuthError, LoginOutcome, login};
 pub use config::MetaConfig;
 pub use server::MetaAdsServer;
+pub use usage_log::{DEFAULT_REPORT_DAYS, MAX_REPORT_DAYS, usage_report};

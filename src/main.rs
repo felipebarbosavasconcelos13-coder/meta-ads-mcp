@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
-use armavita_meta_ads_mcp::{MetaAdsServer, MetaConfig, login};
+use armavita_meta_ads_mcp::{
+    DEFAULT_REPORT_DAYS, MAX_REPORT_DAYS, MetaAdsServer, MetaConfig, login, usage_report,
+};
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -47,6 +49,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut login_requested = false;
     let mut app_id = None;
+    let mut usage_report_requested = false;
+    let mut report_days = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--version" | "-V" => {
@@ -58,6 +62,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
             "--login" => login_requested = true,
+            "--usage-report" => usage_report_requested = true,
+            "--days" => {
+                report_days = Some(parse_days(&args.next().ok_or("--days requires a value")?)?);
+            }
+            value if value.starts_with("--days=") => {
+                report_days = Some(parse_days(value.trim_start_matches("--days="))?);
+            }
             "--app-id" => {
                 app_id = Some(args.next().ok_or("--app-id requires a value")?);
             }
@@ -79,6 +90,18 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
 
+    if usage_report_requested {
+        if login_requested || app_id.is_some() {
+            return Err("--usage-report cannot be combined with --login".into());
+        }
+        let report = usage_report(report_days.unwrap_or(DEFAULT_REPORT_DAYS))?;
+        print!("{report}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if report_days.is_some() {
+        return Err("--days is only valid with --usage-report".into());
+    }
+
     if login_requested {
         let outcome = login(app_id.as_deref()).await?;
         println!(
@@ -98,9 +121,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn parse_days(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|days| (1..=MAX_REPORT_DAYS).contains(days))
+        .ok_or_else(|| format!("--days must be a whole number from 1 to {MAX_REPORT_DAYS}"))
+}
+
 fn print_help() {
     println!(
-        "armavita-meta-ads-mcp {}\n\nUSAGE:\n    armavita-meta-ads-mcp [--transport=stdio]\n    armavita-meta-ads-mcp --login [--app-id ID]\n\nOPTIONS:\n    --transport stdio   Run the local MCP server (default)\n    --login             Complete Meta OAuth and cache the token locally\n    --app-id ID         Override META_APP_ID during login\n    -h, --help          Print help\n    -V, --version       Print version\n\nENVIRONMENT:\n    META_ADS_OFFICIAL_MCP=off   Disable the read-only bridge to Meta's official MCP\n    META_ADS_OFFICIAL_MCP_URL   Official MCP endpoint (https; http only for loopback)\n    META_ADS_TOOLSETS           Tool groups to expose; a list without official disables the bridge",
+        "armavita-meta-ads-mcp {}\n\nUSAGE:\n    armavita-meta-ads-mcp [--transport=stdio]\n    armavita-meta-ads-mcp --login [--app-id ID]\n    armavita-meta-ads-mcp --usage-report [--days N]\n\nOPTIONS:\n    --transport stdio   Run the local MCP server (default)\n    --login             Complete Meta OAuth and cache the token locally\n    --app-id ID         Override META_APP_ID during login\n    --usage-report      Summarize local tool usage and suggest META_ADS_TOOLSETS\n    --days N            Days covered by --usage-report (default 30)\n    -h, --help          Print help\n    -V, --version       Print version\n\nENVIRONMENT:\n    META_ADS_OFFICIAL_MCP=off   Disable the read-only bridge to Meta's official MCP\n    META_ADS_OFFICIAL_MCP_URL   Official MCP endpoint (https; http only for loopback)\n    META_ADS_TOOLSETS           Tool groups to expose; a list without official disables the bridge\n    META_ADS_USAGE_LOG          Local usage log file (absolute path) or off; stores only day, tool, toolset, ok",
         env!("CARGO_PKG_VERSION")
     );
 }

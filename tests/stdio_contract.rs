@@ -45,6 +45,56 @@ fn invalid_cli_arguments_are_not_echoed_into_diagnostics() {
     assert!(!diagnostics.contains("synthetic-sensitive-value"));
 }
 
+#[test]
+fn usage_report_reads_the_configured_log_and_suggests_toolsets() {
+    let dir = std::env::temp_dir().join(format!("armavita-usage-cli-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("usage.jsonl");
+    // A far-future day stays inside any window that ends today or later.
+    fs::write(
+        &log,
+        "{\"day\":\"2999-01-01\",\"tool\":\"list_campaigns\",\"toolset\":\"core\",\"ok\":true}\n\
+         not json\n\
+         {\"day\":\"1999-01-01\",\"tool\":\"list_insights\",\"toolset\":\"insights\",\"ok\":true}\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_armavita-meta-ads-mcp"))
+        .env_clear()
+        .env("META_ADS_USAGE_LOG", &log)
+        .args(["--usage-report", "--days", "7"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("Total calls: 1 (0 failed)"), "{report}");
+    assert!(report.contains("list_campaigns (core)"), "{report}");
+    assert!(
+        report.contains("Toolsets with no use: insights,"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Suggestion: META_ADS_TOOLSETS=core\n"),
+        "{report}"
+    );
+
+    let disabled = std::process::Command::new(env!("CARGO_BIN_EXE_armavita-meta-ads-mcp"))
+        .env_clear()
+        .env("META_ADS_USAGE_LOG", "off")
+        .arg("--usage-report")
+        .output()
+        .unwrap();
+    assert!(!disabled.status.success());
+
+    let bad_days = std::process::Command::new(env!("CARGO_BIN_EXE_armavita-meta-ads-mcp"))
+        .env_clear()
+        .env("META_ADS_USAGE_LOG", &log)
+        .args(["--usage-report", "--days=0"])
+        .output()
+        .unwrap();
+    assert!(!bad_days.status.success());
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[derive(Clone)]
 struct CurrentClient;
 

@@ -111,6 +111,30 @@ For example, `META_ADS_TOOLSETS=insights,audiences`. Unset, empty or `all` keeps
 an unknown name stops the server at startup. Tools outside the selection are neither listed nor
 callable. A list without `official` turns the official MCP bridge off.
 
+### Tool usage log
+
+To find groups you never use, the server appends one line per tool call to a local JSONL file:
+`{"day":"2026-12-03","tool":"list_campaigns","toolset":"core","ok":true}`. Only the UTC day, the
+tool name, its group and whether the call succeeded are written: never arguments, ids, accounts,
+tokens or error text, and nothing is sent anywhere. Unknown tool names are not recorded.
+
+| `META_ADS_USAGE_LOG` | Effect |
+| --- | --- |
+| unset | Windows: `%LOCALAPPDATA%\armavita-meta-ads-mcp\usage.jsonl`; Linux: `$XDG_STATE_HOME/armavita-meta-ads-mcp/usage.jsonl` or `$HOME/.local/state/armavita-meta-ads-mcp/usage.jsonl` |
+| `off`, `0`, `false`, `no` | Nothing is recorded |
+| an absolute file path | That file (a relative path disables the log with a startup warning) |
+
+Several server processes can share the file. Writing stops once it reaches 20 MiB (delete it to
+start over), and a write failure never affects the tool call. To summarize it:
+
+```sh
+armavita-meta-ads-mcp --usage-report            # last 30 days
+armavita-meta-ads-mcp --usage-report --days 90
+```
+
+The report shows total calls, calls and tools used per group, the most used tools, the groups
+with no use, and a suggested `META_ADS_TOOLSETS` with only the used groups (plus `core`).
+
 ## Native diagnostics
 
 Three read-only tools use the public Graph API v27.0 directly, so they work without the official

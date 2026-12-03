@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rmcp::{
     Json, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -116,6 +118,7 @@ use crate::{
         TargetingCategoryPage, search_behaviors, search_demographics, search_geo_locations,
         search_interests, suggest_interests,
     },
+    usage_log::UsageLog,
 };
 
 const SERVER_INSTRUCTIONS: &str = "Use this server for Meta Ads delivery, audiences, reports, media, catalogs, CAPI, partnerships, reach/frequency, and Threads. Keep credentials outside tools; never place access tokens in prompts. Prefer typed tools. For uncommon v27 writes, build and review one frozen request; plans are not atomic. Apply needs APPLY_LIVE_META_ADS_CHANGES; removals need CONFIRM_META_ADS_REMOVALS. Writes are one-shot: reconcile unknown outcomes before retrying. Read current state first; page with next_cursor only as needed.";
@@ -131,31 +134,14 @@ pub struct MetaAdsServer {
     /// Proxy to Meta's official MCP server, when enabled: reads, plus the
     /// phase 2 writes with `META_ADS_OFFICIAL_WRITES=on`.
     official: Option<OfficialBridge>,
+    /// Local tool usage counter (`META_ADS_USAGE_LOG`); `None` when disabled.
+    usage: Option<Arc<UsageLog>>,
 }
 
 impl MetaAdsServer {
     pub fn new(config: MetaConfig) -> Result<Self, StartupError> {
         let graph = GraphClient::new(&config)?;
-        let mut tool_router = Self::tool_router()
-            + Self::automation_router()
-            + Self::ad_engagement_router()
-            + Self::creative_previews_router()
-            + Self::ad_inspection_router()
-            + Self::ad_library_mutations_router()
-            + Self::experiences_router()
-            + Self::extensions_router()
-            + Self::budget_schedules_router()
-            + Self::asset_admin_router()
-            + Self::page_media_router()
-            + Self::catalog_admin_router()
-            + Self::lead_forms_router()
-            + Self::engagement_audiences_router()
-            + Self::access_token_router()
-            + Self::insights_export_router()
-            + Self::batch_read_router()
-            + Self::diagnostics_router()
-            + Self::bulk_duplicate_router()
-            + Self::ig_boost_router();
+        let mut tool_router = Self::full_tool_router();
         if let Some(enabled) = &config.toolsets {
             for tool in tool_router.list_all() {
                 if crate::toolsets::toolset_of(&tool.name)
@@ -182,7 +168,32 @@ impl MetaAdsServer {
             media_root: config.media_root,
             plans: MutationPlanStore::new(),
             official,
+            usage: config.usage_log.map(|path| Arc::new(UsageLog::new(path))),
         })
+    }
+
+    /// Every local tool, before the `META_ADS_TOOLSETS` filter.
+    fn full_tool_router() -> ToolRouter<Self> {
+        Self::tool_router()
+            + Self::automation_router()
+            + Self::ad_engagement_router()
+            + Self::creative_previews_router()
+            + Self::ad_inspection_router()
+            + Self::ad_library_mutations_router()
+            + Self::experiences_router()
+            + Self::extensions_router()
+            + Self::budget_schedules_router()
+            + Self::asset_admin_router()
+            + Self::page_media_router()
+            + Self::catalog_admin_router()
+            + Self::lead_forms_router()
+            + Self::engagement_audiences_router()
+            + Self::access_token_router()
+            + Self::insights_export_router()
+            + Self::batch_read_router()
+            + Self::diagnostics_router()
+            + Self::bulk_duplicate_router()
+            + Self::ig_boost_router()
     }
 
     /// The local tool catalog (without the official bridge's tools).
@@ -1747,6 +1758,40 @@ impl ServerHandler for MetaAdsServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        // Only tools this process actually serves are counted; unknown or
+        // filtered-out names are never recorded.
+        let usage = self.usage.as_ref().and_then(|log| {
+            let served = self.tool_router.has_route(&request.name)
+                || self
+                    .official
+                    .as_ref()
+                    .is_some_and(|official| official.exposes(&request.name));
+            served
+                .then(|| crate::toolsets::toolset_of(&request.name))
+                .flatten()
+                .map(|toolset| (log, request.name.to_string(), toolset))
+        });
+        let response = self.dispatch_tool(request, context).await;
+        if let Some((log, tool, toolset)) = usage {
+            let ok = match &response {
+                Ok(rmcp::model::CallToolResponse::Complete(result)) => {
+                    result.is_error != Some(true)
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            log.record(&tool, toolset, ok);
+        }
+        response
+    }
+}
+
+impl MetaAdsServer {
+    async fn dispatch_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         if !self.tool_router.has_route(&request.name)
             && is_official_tool(&request.name)
             && let Some(official) = &self.official
@@ -1765,6 +1810,27 @@ impl ServerHandler for MetaAdsServer {
         let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(context).await
     }
+}
+
+/// Every tool name per toolset (local tools plus the official allowlist), for
+/// the usage report.
+pub(crate) fn tool_catalog_by_toolset()
+-> std::collections::BTreeMap<crate::toolsets::Toolset, std::collections::BTreeSet<String>> {
+    let mut catalog = std::collections::BTreeMap::<_, std::collections::BTreeSet<String>>::new();
+    let local = MetaAdsServer::full_tool_router()
+        .list_all()
+        .into_iter()
+        .map(|tool| tool.name.to_string());
+    let official = crate::official_bridge::READ_ALLOWLIST
+        .into_iter()
+        .chain(crate::official_bridge::WRITE_ALLOWLIST)
+        .map(str::to_owned);
+    for name in local.chain(official) {
+        if let Some(set) = crate::toolsets::toolset_of(&name) {
+            catalog.entry(set).or_default().insert(name);
+        }
+    }
+    catalog
 }
 
 fn tools_list_result(
@@ -2941,6 +3007,94 @@ mod tests {
         assert_eq!(tools.len(), 136);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_counted_without_arguments_and_unknown_names_are_skipped() {
+        use crate::official_bridge::tests::{FAKE_BLOCKED, FAKE_TOKEN, FakeOfficial};
+
+        let dir = crate::usage_log::tests::temp_dir("server");
+        let path = dir.join("usage.jsonl");
+        let fake = FakeOfficial::start().await;
+        let server = MetaAdsServer::new(
+            MetaConfig::for_test("http://127.0.0.1:9/v27.0", Some(FAKE_TOKEN))
+                .with_official_mcp(&fake.url)
+                .with_usage_log(path.clone()),
+        )
+        .unwrap();
+        let client = connect_client(server).await;
+        let arguments = |value: serde_json::Value| value.as_object().cloned().unwrap();
+
+        let official = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("ads_get_errors").with_arguments(
+                    arguments(serde_json::json!({ "ad_account_id": "act_987654" })),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(official.is_error, Some(true), "{official:?}");
+        // Invalid input fails locally, before any network call.
+        let local = client
+            .peer()
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("read_campaign").with_arguments(arguments(
+                    serde_json::json!({ "campaign_id": "secret-value" }),
+                )),
+            )
+            .await;
+        assert!(
+            local.is_err() || local.as_ref().is_ok_and(|r| r.is_error == Some(true)),
+            "{local:?}"
+        );
+        let _ = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("not_a_tool"))
+            .await;
+        let _ = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new(FAKE_BLOCKED[0]))
+            .await;
+
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                if contents.lines().count() >= 2 {
+                    break contents;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("usage lines must be written");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let contents = std::fs::read_to_string(&path).unwrap_or(contents);
+        let lines = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let today = crate::usage_log::today_utc();
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({"day": today, "tool": "ads_get_errors", "toolset": "official", "ok": true}),
+                serde_json::json!({"day": today, "tool": "read_campaign", "toolset": "core", "ok": false}),
+            ],
+            "{contents}"
+        );
+        for secret in [
+            "act_987654",
+            "987654",
+            "secret-value",
+            FAKE_TOKEN,
+            "not_a_tool",
+            FAKE_BLOCKED[0],
+        ] {
+            assert!(!contents.contains(secret), "{secret} leaked: {contents}");
+        }
+        drop(client);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

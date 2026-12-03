@@ -58,6 +58,8 @@ pub struct MetaConfig {
     pub(crate) official_mcp_url: Option<String>,
     /// `META_ADS_OFFICIAL_WRITES=on`: the bridge also exposes official writes.
     pub(crate) official_writes: bool,
+    /// Local tool usage log file (`META_ADS_USAGE_LOG`); `None` disables it.
+    pub(crate) usage_log: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +111,18 @@ impl MetaConfig {
                 .as_deref(),
         )
         .map_err(ConfigError::OfficialWrites)?;
+        let usage_log = match crate::usage_log::setting_from_env() {
+            crate::usage_log::UsageLogSetting::Path(path) => Some(path),
+            crate::usage_log::UsageLogSetting::Invalid => {
+                tracing::warn!(
+                    "{} must be an absolute file path or off; tool usage is not recorded",
+                    crate::usage_log::USAGE_LOG_ENV
+                );
+                None
+            }
+            crate::usage_log::UsageLogSetting::Disabled
+            | crate::usage_log::UsageLogSetting::Unavailable => None,
+        };
 
         Ok(Self {
             api_base: format!("https://graph.facebook.com/{DEFAULT_GRAPH_API_VERSION}"),
@@ -119,6 +133,7 @@ impl MetaConfig {
             toolsets,
             official_mcp_url,
             official_writes,
+            usage_log,
         })
     }
 
@@ -133,7 +148,14 @@ impl MetaConfig {
             toolsets: None,
             official_mcp_url: None,
             official_writes: false,
+            usage_log: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_usage_log(mut self, path: PathBuf) -> Self {
+        self.usage_log = Some(path);
+        self
     }
 
     #[cfg(test)]
