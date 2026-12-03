@@ -102,6 +102,33 @@ Claude Code can use the included [`.mcp.json`](.mcp.json). For Codex, use the
 
 [Full setup guide](docs/SETUP.md): permissions, authentication, client settings, and media uploads.
 
+## Agent skills
+
+The [`skills/`](skills) folder has two agent skills (a folder with `SKILL.md` plus `references/`) that
+teach an assistant how to run this server safely:
+
+- [`skills/meta-ads-mcp`](skills/meta-ads-mcp/SKILL.md): configuration, mandatory safety rules,
+  toolsets, the official bridge, error codes, and a generated reference of every tool
+  ([`references/tools.md`](skills/meta-ads-mcp/references/tools.md)).
+- [`skills/meta-ads-mcp-workflows`](skills/meta-ads-mcp-workflows/SKILL.md): playbooks with
+  schema-valid argument examples (account diagnosis, paused campaign builds with `validate_only`,
+  messaging and call ads, advanced creatives, boosting, duplication, media, reports, audiences,
+  leads, catalogs, CAPI).
+
+The skills are written in Brazilian Portuguese. To install, copy or link both folders into your
+agent's skills directory: `~/.claude/skills/` (Claude Code), `~/.gemini/antigravity/skills/`
+(Antigravity), `~/.codex/skills/` (Codex), or Hermes's skills folder. For example:
+
+```sh
+cp -r skills/meta-ads-mcp skills/meta-ads-mcp-workflows ~/.claude/skills/
+```
+
+After the tool list changes, regenerate the tool reference from a `tools/list` dump:
+
+```sh
+node scripts/gen-skill-tools-reference.mjs path/to/tools.json
+```
+
 ## Before changing live ads
 
 Keep write approvals enabled in your MCP client. Review mutation plans before applying them;
