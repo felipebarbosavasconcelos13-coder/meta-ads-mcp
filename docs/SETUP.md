@@ -193,11 +193,19 @@ The server also exposes read-only tools from Meta's official Ads MCP
 ## Media uploads
 
 Set `META_MEDIA_ROOT` to an existing absolute directory you control. Pass tool paths relative to
-that folder. Uploads stay disabled if this setting is absent.
+that folder. Local file uploads stay disabled if this setting is absent; public `https_url`
+uploads and cross-account image copies work without `META_MEDIA_ROOT`.
 
-- JPEG/PNG images: up to 15 MiB.
-- MP4/MOV videos: up to 512 MiB.
-- Larger videos: use a public HTTPS `file_url` without credentials, which Meta downloads.
+- JPEG/PNG images: local files up to 15 MiB (`kind: "local_file"`), cross-account copies
+  (`kind: "existing_account_image"`), or public HTTPS URLs (`kind: "https_url"`). Because Meta's
+  `POST /act_<id>/adimages` does not natively fetch external URLs, the server downloads the image
+  in memory (never written to disk) with strict limits: HTTPS only (no downgrade redirects to HTTP),
+  no embedded credentials, DNS/SSRF blocking for private, loopback, and link-local hosts, bounded
+  timeouts, 15 MiB cap, and matching `image/jpeg` or `image/png` `Content-Type` plus magic bytes.
+  Meta access tokens are never sent to the origin URL.
+- MP4/MOV videos: local files up to 512 MiB (`kind: "local_file"`), or public HTTPS URLs
+  (`kind: "https_url"`), which pass `file_url` natively to `POST /act_<id>/advideos` so Meta
+  downloads the video directly without the server fetching it.
 - Lead form documents: PDF/JPEG/PNG up to 20 MiB.
 - Catalog feeds: UTF-8 CSV/TSV/XML/JSON up to 64 MiB.
 - Playable archives: ZIP up to 5 MiB.
